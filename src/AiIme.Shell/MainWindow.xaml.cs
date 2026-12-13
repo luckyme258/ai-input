@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Input;
+using AiIme.Core.Composition;
 using AiIme.Core.Dictionary;
 using AiIme.Core.Learning;
 using AiIme.Core.Models;
@@ -17,7 +18,7 @@ public partial class MainWindow : Window
 {
     private readonly IPinyinDictionary _dictionary;
     private readonly HabitLearner _learner;
-    private readonly CandidateRanker _ranker;
+    private readonly CandidatePipeline _pipeline;
     private readonly IClipboardPoster _poster;
     private readonly IUserProfileStore _store;
 
@@ -30,7 +31,7 @@ public partial class MainWindow : Window
     {
         _dictionary = dictionary;
         _learner = learner;
-        _ranker = ranker;
+        _pipeline = new CandidatePipeline(dictionary, ranker);
         _poster = poster;
         _store = store;
         InitializeComponent();
@@ -69,13 +70,9 @@ public partial class MainWindow : Window
 
         var context = BuildContext();
 
-        // 两条路：
-        //   * 实现了 IPinyinEngine 的（Zig）——一次调用就召回 + 排好序，不能再过 C# 排序器；
-        //   * 老路（TrieDictionary）——召回后用 CandidateRanker 打分排序。
-        // 这里不是临时分支，是 M3 灰度要的"双跑"入口：同一个窗口能跑两套引擎。
-        var ranked = _dictionary is IPinyinEngine zig
-            ? zig.Recall(query, context, 20)
-            : _ranker.Rank(_dictionary.Recall(query), context);
+        // 两条引擎路的分叉收在 CandidatePipeline 里（Zig 的排序在 C 侧，
+        // 走过 C# 排序器就等于把 bigram 分抹掉）。这里只调一个方法。
+        var ranked = _pipeline.Query(query, context, 20);
 
         var index = 1;
         foreach (var c in ranked.Take(20))

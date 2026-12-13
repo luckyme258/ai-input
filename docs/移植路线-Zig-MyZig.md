@@ -713,8 +713,57 @@ Zig 侧按 key + base 降序取第一条，于是"词频大的赢"。两边各�
 单测：Zig 18/18（新增 1 条 bump 用例）、C# 50/50（新增 1 条 sink 镜像用例），
 双跑对拍仍 12/12 一致。
 
-## 附：一图流
+### 9.13 TSF 侧接线：引擎切换、上下文补齐、分支收口
 
+TSF 早就在用 `EngineFactory`，所以"切引擎"本身不用改。真正缺的是三件别的事：
+
+**① 宿主进程里怎么切？——配置文件，不能用环境变量**
+
+TSF 是被宿主（explorer / chrome / Word）加载的，环境变量得改到**每个宿主进程**身上去，
+不现实。于是加了 `%LOCALAPPDATA%\AiIme\engine.txt`，内容 `zig` 或 `cs`，优先级：
+
+```
+AIIME_ENGINE 环境变量  >  engine.txt  >  默认 C#
+```
+
+试打页是独立进程，用环境变量；装进系统后用配置文件。回退只需把文件内容改成 `cs`（或删掉）。
+
+**② 分叉不该写在两个外壳里——`CandidatePipeline`**
+
+`is IPinyinEngine ? 一次调用 : Recall + Rank` 这个判断原来在 WPF 的 `MainWindow` 和 TSF 的
+`CompositionState` 里各写一遍。漏一处就会出现"某个宿主里 bigram 分没生效"这种极难查的差异。
+现在收进 `CandidatePipeline.Query(pinyin, context, max)`，两个外壳都只调它。
+
+**③ TSF 从来没传过上下文——bigram/trigram 是死的**
+
+`KeyEventSink` 里 `Append()` / `Backspace()` 都是空上下文调的，`_committedWords` 只在
+`RecordCommit` 时用了一次。也就是说：**学习一直在写 ngram，分数里却从来没读到过**。
+Zig 路上这个洞格外明显——排序全在 C 侧，不给上下文就只剩基础词频。
+
+补上 `BuildContext()`（最近已上屏词 + 会话内词），`Append`/`Backspace` 都带上；
+`_committedWords` 超过 64 条就裁掉头部（会话内上浮只关心"最近出现过"）。
+
+**顺带**：`AiIme.Tsf.csproj` 加了两条条件拷贝，把 `aiime.dll` 与 `dict.bin` 放到 comhost 旁边
+（存在才拷，没装 Zig 的机器照样能出包）。
+
+**验证（`tests/AiIme.Smoke`，在 TSF 产物目录形态下跑）**
+
+```
+模式原值 : cs → 引擎 C#（Trie）      召回 shijie: 世界 时节 世界观 世界级 世界杯 …
+模式原值 : zig → 引擎 Zig（aiime.dll） 召回 shijie: 世界杯 世界 时节 世界观 世界级
+
+学习后世界杯: score=8.8383 rank=1（学之前 4.8383）
+```
+
+最后一行是个意外的交叉验证：两个引擎读**同一个** `profile.db`、用**同一套权重**，
+同一句话算出来的分数一分不差（C# 侧学到 2.0 → 4.8383，Zig 侧再加 2.0 → 8.8383）。
+顺带把 `aiime-compare` 也改成"两边共用一个记忆库"，否则比出来的差异是输入没对齐，
+不是引擎差异——换成一个非空 profile.db 后仍 **12/12 一致**。
+
+**还没做的**：真正装进系统。`AiIme.Tsf.RegisterTool.exe register` 要写 HKLM + 注册 TSF profile，
+必须管理员权限，而且会改用户的输入法列表，所以这一步留给人工确认后再执行。
+
+## 附：一图流
 ```
 宿主进程（Chrome / Word …）
 ├─ AiIme.Tsf（不变，C# 或未来的 C++ 壳）

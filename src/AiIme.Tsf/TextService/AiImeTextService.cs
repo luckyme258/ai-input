@@ -43,8 +43,10 @@ public sealed class AiImeTextService : ITfTextInputProcessor
             // 二分排查：v9 恢复引擎 + 实例化 KeyEventSink（CCW 对象），
             // 但不挂接到 KeystrokeMgr，确认 sink 对象构造/包装本身是否触发崩溃。
             var anchorDir = Path.GetDirectoryName(typeof(AiImeTextService).Assembly.Location);
-            TsfDebugLog.Write("Activate", "step: create engine");
+            TsfDebugLog.Write("Activate", $"step: create engine（mode={EngineFactory.ResolveMode()} " +
+                                          $"file={EngineFactory.EngineModeFile}）");
             _engine = EngineFactory.Create(anchorDir);
+            TsfDebugLog.Write("Activate", $"engine ready：zig={_engine.IsZig}");
             TsfDebugLog.Write("Activate", "step: create composition");
             _composition = new CompositionState(_engine.Dictionary, _engine.Ranker);
             TsfDebugLog.Write("Activate", "step: create composer");

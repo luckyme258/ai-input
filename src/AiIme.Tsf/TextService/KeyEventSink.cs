@@ -31,6 +31,19 @@ public sealed class KeyEventSink : ITfKeyEventSink
     /// <summary>最近已上屏词序列（用于 n-gram 上下文）。</summary>
     private readonly List<string> _committedWords = new();
 
+    /// <summary>
+    /// 组装召回用的上下文：最近两个已上屏词（bigram/trigram）+ 本次会话出现过的词。
+    ///
+    /// 以前 <c>Append</c>/<c>Backspace</c> 都是空上下文调的——等于 TSF 路径上
+    /// bigram/trigram 分从来没生效过（只有学习写入了 ngram，分数里却看不到）。
+    /// Zig 路尤其明显：它的排序完全在 C 侧，不给上下文就只剩基础词频。
+    /// </summary>
+    private InputContext BuildContext() => new()
+    {
+        PreviousWords = _committedWords,
+        RecentSessionWords = _committedWords,
+    };
+
     /// <summary>最近一次按键携带的 ITfContext 指针（焦点丢失结束 composition 时复用）。</summary>
     private IntPtr _lastPic;
 
@@ -271,7 +284,7 @@ public sealed class KeyEventSink : ITfKeyEventSink
                         pfEaten = 0;
                         return HResult.S_OK;
                     }
-                    eaten = _composition.Backspace();
+                    eaten = _composition.Backspace(BuildContext());
                     action = "Backspace";
                     _selectedIndex = 0;
                     _pageOffset = 0;
@@ -317,7 +330,7 @@ public sealed class KeyEventSink : ITfKeyEventSink
                     // 字母键：由状态机按 VK 转字符后累积。
                     _selectedIndex = 0;
                     _pageOffset = 0;
-                    eaten = _composition.Append(VkToChar(vk));
+                    eaten = _composition.Append(VkToChar(vk), BuildContext());
                     action = $"Key 0x{vk:X2}";
                     if (eaten) _composer.Commit(pic, _composition);
                     break;
@@ -456,9 +469,12 @@ public sealed class KeyEventSink : ITfKeyEventSink
 
         if (!string.IsNullOrEmpty(word))
         {
-            var context = new InputContext { PreviousWords = _committedWords };
+            var context = BuildContext();
             _learner.RecordCommit(word, context, wasCorrection: correction);
             _committedWords.Add(word);
+
+            // 会话内上浮只需要"最近出现过"，留太多只是每次按键多扫一遍。
+            if (_committedWords.Count > 64) _committedWords.RemoveRange(0, _committedWords.Count - 64);
 
             _composer.CommitText(pic, word, candidates.Count, finalCommit: true);
         }

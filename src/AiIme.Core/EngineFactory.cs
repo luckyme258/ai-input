@@ -33,17 +33,52 @@ public static class EngineFactory
     public const string EngineModeVariable = "AIIME_ENGINE";
 
     /// <summary>
+    /// 配置文件方式的引擎开关：<c>%LOCALAPPDATA%\AiIme\engine.txt</c>，内容 <c>zig</c> 或 <c>cs</c>。
+    ///
+    /// 为什么还要这个：TSF 是**被宿主进程加载**的（explorer/chrome/Word），
+    /// 环境变量得改到每个宿主身上去，不现实；而试打页是独立进程，环境变量最方便。
+    /// 所以优先级是「环境变量 &gt; 配置文件 &gt; 默认 C#」——试打页用环境变量，
+    /// 装进系统后用配置文件。
+    /// </summary>
+    public static string EngineModeFile => Path.Combine(AppDataDirectory, "engine.txt");
+
+    /// <summary>个人数据目录：<c>%LOCALAPPDATA%\AiIme</c>。</summary>
+    public static string AppDataDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AiIme");
+
+    /// <summary>
     /// 按默认路径组装引擎。词典目录由 <see cref="DictPaths.ResolveDefaultDirectory(string?)"/> 定位；
     /// <paramref name="anchorDirectory"/> 为外壳提供的程序集目录锚点（comhost 下 BaseDirectory 可能为空）。
     /// </summary>
     public static EngineBundle Create(string? anchorDirectory = null)
     {
-        var mode = Environment.GetEnvironmentVariable(EngineModeVariable);
-        return IsZigMode(mode) ? CreateZig(anchorDirectory) : CreateManaged(anchorDirectory);
+        return IsZigMode(ResolveMode()) ? CreateZig(anchorDirectory) : CreateManaged(anchorDirectory);
+    }
+
+    /// <summary>当前生效的引擎模式原值（用于日志：要能一眼看出"到底谁让它走了 Zig"）。</summary>
+    public static string ResolveMode()
+    {
+        var env = Environment.GetEnvironmentVariable(EngineModeVariable);
+        if (!string.IsNullOrWhiteSpace(env)) return env;
+
+        try
+        {
+            if (File.Exists(EngineModeFile))
+            {
+                var text = File.ReadAllText(EngineModeFile).Trim();
+                if (text.Length > 0) return text;
+            }
+        }
+        catch
+        {
+            // 配置文件读不了就当没配，不阻断输入法启动。
+        }
+
+        return "cs";
     }
 
     private static bool IsZigMode(string? mode)
-        => string.Equals(mode, "zig", StringComparison.OrdinalIgnoreCase);
+        => string.Equals(mode?.Trim(), "zig", StringComparison.OrdinalIgnoreCase);
 
     private static EngineBundle CreateManaged(string? anchorDirectory)
     {

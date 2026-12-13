@@ -48,11 +48,16 @@ internal static class Program
 
         // Zig 侧：优先 dict.bin（就在输出目录里），没有就退回 TSV 目录
         var zigDictPath = ResolveZigDict(dictDir);
-        using var zigEngine = ZigEngine.Open(zigDictPath, null);
+
+        // 记忆库必须和 C# 侧**同一个文件**：否则一边带着用户词频、一边空记忆，
+        // 差出来的不是引擎差异，而是"输入没对齐"。
+        var profilePath = ResolveProfile();
+        using var zigEngine = ZigEngine.Open(zigDictPath, profilePath);
         var zigDict = new ZigDictionary(zigEngine);
 
         Console.WriteLine($"C#  词典: {dictDir}");
         Console.WriteLine($"Zig 词典: {zigDictPath}");
+        Console.WriteLine($"记忆库  : {profilePath ?? "(无)"}");
         Console.WriteLine($"Zig ABI : {ZigEngine.VersionText}");
         Console.WriteLine($"比对条数: 前 {top} 个候选\n");
 
@@ -89,5 +94,14 @@ internal static class Program
             if (File.Exists(p)) return p;
         }
         return fallbackDir;
+    }
+
+    /// <summary>与 <c>SqliteProfileStore</c> 的默认路径保持一致。</summary>
+    private static string? ResolveProfile()
+    {
+        var path = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AiIme", "profile.db");
+        return File.Exists(path) ? path : null;
     }
 }

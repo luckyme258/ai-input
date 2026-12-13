@@ -26,4 +26,15 @@
     <ProjectReference Include="..\AiIme.Core\AiIme.Core.csproj" />
   </ItemGroup>
 
+  <!--
+    Zig 引擎产物。存在才拷：没装 Zig 的机器照样能出包（AIIME_ENGINE 没配就是纯 C# 路）。
+    comhost 加载的是本目录的 AiIme.Tsf.dll，P/Invoke 找 "aiime" 也解析到本目录。
+  -->
+  <ItemGroup>
+    <None Include="..\..\zig\zig-out\bin\aiime.dll" Condition="Exists('..\..\zig\zig-out\bin\aiime.dll')"
+          Link="aiime.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <None Include="..\..\zig\dict.bin" Condition="Exists('..\..\zig\dict.bin')"
+          Link="dict.bin" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
 </Project>

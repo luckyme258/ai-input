@@ -12,8 +12,7 @@ namespace AiIme.Core.Composition;
 /// </summary>
 public sealed class CompositionState
 {
-    private readonly IPinyinDictionary _dictionary;
-    private readonly CandidateRanker _ranker;
+    private readonly CandidatePipeline _pipeline;
 
     /// <summary>当前已累积的拼音串（小写字母）。</summary>
     public string Pinyin { get; private set; } = string.Empty;
@@ -26,8 +25,7 @@ public sealed class CompositionState
 
     public CompositionState(IPinyinDictionary dictionary, CandidateRanker ranker)
     {
-        _dictionary = dictionary ?? throw new ArgumentNullException(nameof(dictionary));
-        _ranker = ranker ?? throw new ArgumentNullException(nameof(ranker));
+        _pipeline = new CandidatePipeline(dictionary, ranker);
     }
 
     /// <summary>
@@ -67,7 +65,6 @@ public sealed class CompositionState
             return;
         }
 
-        var recalled = _dictionary.Recall(Pinyin);
-        Candidates = _ranker.Rank(recalled, context ?? new InputContext());
+        Candidates = _pipeline.Query(Pinyin, context ?? new InputContext());
     }
 }
