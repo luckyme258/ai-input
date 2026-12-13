@@ -587,6 +587,52 @@ Windows PowerShell 5.1 读 UTF-8 无 BOM 脚本会把中文和引号一起搞坏
 读得到个人记忆，学不到新东西。写路径要么留在 C#（`SqliteProfileStore` 不动），
 要么下一步补 `ai_ime_learn`，取决于 M3 灰度时引擎归谁。
 
+### 9.10 接进 WPF 壳：`AIIME_ENGINE=zig`（M3 前半，已落地）
+
+**接线只有三处改动**，`MainWindow` 的界面与交互一行没动：
+
+| 位置 | 改动 |
+|---|---|
+| `EngineFactory` | 读环境变量 `AIIME_ENGINE`，`zig` 走 DLL，其余走原 C#；两套装配返回同一个 `EngineBundle` |
+| `IPinyinEngine`（新接口） | `Recall(pinyin, context, max)`——一次调用完成召回+排序 |
+| `MainWindow.RefreshCandidates` | 按 `_dictionary is IPinyinEngine` 分流 |
+
+**为什么需要新接口**：`IPinyinDictionary.Recall(string)` 只传拼音，而上文（bigram/trigram）在
+`InputContext` 里、是排序时才有的东西。Zig 的排序在引擎内部，拿不到上文就等于放弃上下文分。
+所以给它一条独立入口，而不是把上下文塞进词典接口（那会把 `TrieDictionary` 也拖下水）。
+
+**`PassThroughRanker` 是必需的，不是凑数**：`CandidateRanker.Rank` 是 `virtual`，覆写后原样返回。
+如果漏了它、让外壳继续调基类，C# 会用自己那套权重把 Zig 算出来的分数**再算一遍**——
+上文的 bigram 分没了，用户词频也从 Zig 的内存快照退回 C# 的 SQLite 查询，等于白接。
+
+**双跑对拍（`tests/AiIme.EngineCompare`）**：同一批拼音分别喂两个引擎，比较前 10 个候选，退出码可挂 CI。
+
+```
+12 条查询，8 条有差异
+✗ a      C#: 啊 爱 爱面子 按 按照 安全 安 …      Zig: 啊 按 爱 凹 按照 哀求 挨打 …
+✗ n      C#: 农村 农民 农业 女 女孩儿 呢 …        Zig: 年 你 那 能 内 呢 女 …
+✓ nihao ✓ nihaoma ✓ ceshi ✓ shurufa
+✗ shijie C#: 世界 世界杯 世界各地 使节 …          Zig: 世界 时节 世界观 世界级 …
+```
+
+**这不是移植缺陷，是同分规则的差异**：C# 侧 `OrderByDescending(Score)`，而词典 base 归一化后
+几乎全是 1.0，于是排序退化成"词典迭代顺序"（不可复现）。Zig 侧改成了四级全序
+（exact → base 降序 → 短词优先 → 词条下标），所以结果稳定但不同。
+
+**这条差异必须由产品决定，不能由实现顺手决定**，两个选项：
+
+- **A. 把规则搬回 C#**：`CandidateRanker` 也改成四级全序。好处是两条路输出一致、可以逐字对拍；
+  代价是改了现网行为（用户已经习惯的候选顺序会变）。
+- **B. 接受差异**：Zig 上路后排序本来就要变，把它当作一次"排序改进"发版说明。
+  代价是 M3 的"100% 一致"验收标准要作废，改成"人工抽检 + 已知差异清单"。
+
+建议 A：真正的输入法不该有"不可复现的排序"，而且这一步做完，双跑就从"看差异"变成"守一致"，
+后面接 TSF 才有回归基线。
+
+**已知限制（试打页阶段）**：Zig 侧在 `open` 时把 `profile.db` 读成内存快照，
+而学习写入仍在 C#（`SqliteProfileStore`）。所以**本次会话新学的词要重启才生效**。
+M3 接 TSF 前必须解决：要么 C 侧补 `ai_ime_learn`，要么定时重开句柄。
+
 ## 附：一图流
 
 ```
