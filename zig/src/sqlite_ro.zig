@@ -322,12 +322,29 @@ fn readVarint(buf: []const u8, pos: *usize) !u64 {
 
 const testing = std.testing;
 
+/// 定位测试库。@src().file 在 0.17 里只给「相对根源文件目录」的路径
+/// （dirname 可能是 null），所以按 CWD 试几个候选，命中即用。
+const test_db_candidates = [_][]const u8{
+    "testdata/profile.db",
+    "../testdata/profile.db",
+    "zig/testdata/profile.db",
+};
+
+fn testDbPath(io: std.Io) ?[]const u8 {
+    for (test_db_candidates) |p| {
+        _ = std.Io.Dir.cwd().statFile(io, p, .{}) catch continue;
+        return p;
+    }
+    return null;
+}
+
 test "解析 testdata/profile.db 的三张表" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
 
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/profile.db", testing.allocator, .limited(1 << 24));
+    const db_file = testDbPath(io) orelse return error.SkipZigTest;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, db_file, testing.allocator, .limited(1 << 24));
     defer testing.allocator.free(bytes);
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

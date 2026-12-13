@@ -150,9 +150,25 @@ fn joinKeyBuf(buf: []u8, parts: []const []const u8) ?[]const u8 {
 
 const testing = std.testing;
 
+/// 定位测试库。@src().file 在 0.17 里只给「相对根源文件目录」的路径
+/// （zig test src/root.zig 时 profile.zig 的 @src().file 就是 "profile.zig"，
+/// dirname 为 null），所以不能靠它拼路径，改按 CWD 试几个候选。
+const test_db_candidates = [_][]const u8{
+    "testdata/profile.db",
+    "../testdata/profile.db",
+    "zig/testdata/profile.db",
+};
+
+fn testDbPath(io: std.Io) ?[]const u8 {
+    for (test_db_candidates) |p| {
+        _ = std.Io.Dir.cwd().statFile(io, p, .{}) catch continue;
+        return p;
+    }
+    return null;
+}
+
 fn dbAvailable(io: std.Io) bool {
-    _ = std.Io.Dir.cwd().statFile(io, "testdata/profile.db", .{}) catch return false;
-    return true;
+    return testDbPath(io) != null;
 }
 
 test "从 profile.db 建内存快照并查询" {
@@ -161,7 +177,8 @@ test "从 profile.db 建内存快照并查询" {
     const io = threaded.io();
     if (!dbAvailable(io)) return error.SkipZigTest;
 
-    const p = try Profile.load(testing.allocator, io, "testdata/profile.db");
+    const db_path = testDbPath(io) orelse return error.SkipZigTest;
+    const p = try Profile.load(testing.allocator, io, db_path);
     defer {
         p.deinit();
         testing.allocator.destroy(p);
