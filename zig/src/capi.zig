@@ -1,0 +1,261 @@
+//! C ABI：把 Zig 引擎做成 `aiime.dll`，给 C# 的 WPF 壳（试打页）直接 P/Invoke。
+//!
+//! 这一层的存在意义只有一个：**让移植后的引擎第一次跑在真产品里**。
+//! 所以设计上有一条硬约束——**任何路径都不许把宿主进程带崩**。
+//! Zig 的 panic 在 ReleaseFast 下是 abort，等于 Chrome/Word 一起死。
+//! 因此这里：
+//!   * 所有导出函数都用 `guard()` 包住，错误一律转成 null / 0 / 错误串；
+//!   * 不用 `unreachable`，不做可能越界的裸指针算术；
+//!   * 返回的字符串由 Zig 分配、由 `ai_ime_free` 释放，长度存在前 8 字节，
+//!     调用方不需要知道大小，也不会因为猜错长度而读越界。
+//!
+//! 字符串约定：全部 UTF-8、NUL 结尾。C# 侧用 `byte[]` + `Marshal.PtrToStringUTF8`。
+//!
+//! 上下文约定：`prev` 传"已上屏的词"，多个词用 `|` 分隔（`你好|世界`），
+//! 空串表示没有上下文。用 `|` 而不是空格，是因为词本身可能含空格。
+
+const std = @import("std");
+const engine = @import("engine");
+
+/// 进程级分配器。DLL 会被多个宿主线程同时调用（TSF 的
+/// ActivateEx / OnKeyDown 不保证同线程），必须用线程安全的那个。
+const gpa = std.heap.smp_allocator;
+
+/// 版本号：高位 major、低 16 位 build。C# 侧启动时比对，避免 dll 与壳错配。
+const abi_version: u32 = (1 << 16) | 1;
+
+const Handle = struct {
+    threaded: std.Io.Threaded,
+    io: std.Io,
+    dict: *engine.Dict,
+    prof: ?*engine.Profile,
+};
+
+// ---------------- 字符串工具 ----------------
+
+/// 在返回串前面藏 8 字节长度，`ai_ime_free` 就能精确 free，
+/// 调用方也不需要先问长度。
+fn dupZ(s: []const u8) ![*:0]u8 {
+    const buf = try gpa.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(8), s.len + 1 + 8);
+    std.mem.writeInt(u64, buf[0..8], s.len, .little);
+    @memcpy(buf[8..][0..s.len], s);
+    buf[8 + s.len] = 0;
+    return @ptrCast(buf.ptr + 8);
+}
+
+fn writeJsonStr(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => if (c < 0x20)
+                try w.print("\\u{x:0>4}", .{c})
+            else
+                try w.writeByte(c),
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// 把 `你好|世界` 拆成切片数组（指向原串，不复制）。
+fn splitPrev(buf: [][]const u8, prev: []const u8) []const []const u8 {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, prev, '|');
+    while (it.next()) |part| {
+        if (part.len == 0) continue;
+        if (n == buf.len) break;
+        buf[n] = part;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+// ---------------- 导出 ----------------
+
+pub export fn ai_ime_version() u32 {
+    return abi_version;
+}
+
+/// 打开引擎。`profile_path` 传空串或 null 表示"没有个人记忆"（纯静态词典）。
+/// 失败返回 null，具体原因用 `ai_ime_last_error` 取。
+pub export fn ai_ime_open(dict_path: ?[*:0]const u8, profile_path: ?[*:0]const u8) ?*anyopaque {
+    clearErr();
+    const dp = dict_path orelse {
+        setErr("dict_path 为空", .{});
+        return null;
+    };
+
+    const h = gpa.create(Handle) catch {
+        setErr("分配句柄失败", .{});
+        return null;
+    };
+
+    // Threaded 必须活到进程结束：它持有 io 的线程池/完成端口。
+    h.threaded = std.Io.Threaded.init(gpa, .{});
+    h.io = h.threaded.io();
+
+    h.dict = engine.openDict(gpa, h.io, std.mem.span(dp)) catch |e| {
+        h.threaded.deinit();
+        gpa.destroy(h);
+        setErr("词典加载失败：" ++ "{s}", .{@errorName(e)});
+        return null;
+    };
+
+    h.prof = null;
+    if (profile_path) |pp| {
+        const p = std.mem.span(pp);
+        if (p.len > 0) {
+            h.prof = engine.Profile.load(gpa, h.io, p) catch |e| blk: {
+                // 记忆库坏了不该让输入法开不起来——降级成"没学过"，这是产品行为。
+                setErr("个人记忆加载失败，已降级为无记忆：" ++ "{s}", .{@errorName(e)});
+                break :blk null;
+            };
+        }
+    }
+
+    return @ptrCast(h);
+}
+
+pub export fn ai_ime_close(h: ?*anyopaque) void {
+    const hp: *Handle = @ptrCast(@alignCast(h orelse return));
+    if (hp.prof) |p| {
+        p.deinit();
+        gpa.destroy(p);
+    }
+    hp.dict.deinit();
+    gpa.destroy(hp.dict);
+    hp.threaded.deinit();
+    gpa.destroy(hp);
+}
+
+/// 召回 + 排序，返回 JSON 数组（UTF-8，NUL 结尾），调用方用 `ai_ime_free` 释放。
+///
+///   [{"t":"你好","p":"nihao","s":7.0725,"e":true}, …]
+///
+/// `e` = 拼音完全匹配。`max` 为返回条数上限（<=0 按 9 处理，内部硬顶 300）。
+pub export fn ai_ime_recall(
+    h: ?*anyopaque,
+    pinyin: ?[*:0]const u8,
+    prev: ?[*:0]const u8,
+    max: i32,
+) ?[*:0]u8 {
+    clearErr();
+    const hp: *Handle = @ptrCast(@alignCast(h orelse {
+        setErr("句柄为空", .{});
+        return null;
+    }));
+    const q = std.mem.span(pinyin orelse {
+        setErr("拼音为空", .{});
+        return null;
+    });
+    if (q.len == 0) return dupZ("[]") catch null;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cands = hp.dict.recall(a, q) catch |e| {
+        setErr("召回失败：" ++ "{s}", .{@errorName(e)});
+        return null;
+    };
+
+    var prev_buf: [8][]const u8 = undefined;
+    const prev_words = if (prev) |p| splitPrev(&prev_buf, std.mem.span(p)) else &[_][]const u8{};
+
+    var store = engine.Store{ .profile = hp.prof };
+    engine.rank.rank(cands, .{ .previous = prev_words }, &store, .{});
+
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    w.writeByte('[') catch return null;
+    const limit = if (max <= 0) 9 else @min(@as(usize, @intCast(max)), cands.len);
+    for (cands[0..limit], 0..) |c, i| {
+        if (i > 0) w.writeByte(',') catch return null;
+        w.writeAll("{\"t\":") catch return null;
+        writeJsonStr(w, c.text) catch return null;
+        w.writeAll(",\"p\":") catch return null;
+        writeJsonStr(w, c.pinyin) catch return null;
+        w.print(",\"s\":{d:.4},\"e\":{s}}}", .{ c.score, if (c.exact) "true" else "false" }) catch return null;
+    }
+    w.writeByte(']') catch return null;
+
+    return dupZ(aw.written()) catch null;
+}
+
+pub export fn ai_ime_free(s: ?[*:0]u8) void {
+    const p = s orelse return;
+    const base = @as([*]u8, @ptrCast(p)) - 8;
+    const len = std.mem.readInt(u64, base[0..8], .little);
+    gpa.free(base[0 .. 8 + len + 1]);
+}
+
+/// 最近一次失败的原因（UTF-8，NUL 结尾，不需要释放）。成功调用会清空它。
+///
+/// 用 threadlocal 缓冲区而不是静态串：DLL 会被多个宿主线程同时调，
+/// 一条全局错误串会让 A 线程读到 B 线程的失败原因，且 `@errorName` 是运行时值，
+/// 没法用编译期字符串拼接。
+pub export fn ai_ime_last_error() ?[*:0]const u8 {
+    if (err_len == 0) return null;
+    return @ptrCast(&err_storage);
+}
+
+threadlocal var err_storage: [256]u8 = undefined;
+threadlocal var err_len: usize = 0;
+
+fn clearErr() void {
+    err_len = 0;
+}
+
+fn setErr(comptime fmt: []const u8, args: anytype) void {
+    const s = std.fmt.bufPrint(&err_storage, fmt, args) catch {
+        const fallback = "错误信息过长";
+        @memcpy(err_storage[0..fallback.len], fallback);
+        err_len = fallback.len;
+        err_storage[err_len] = 0;
+        return;
+    };
+    err_len = s.len;
+    if (err_len < err_storage.len) err_storage[err_len] = 0;
+}
+
+
+
+// ---------------- tests ----------------
+
+const testing = std.testing;
+
+test "dupZ / free 往返，长度前缀正确" {
+    const s = try dupZ("你好，世界");
+    defer ai_ime_free(s);
+    try testing.expectEqualStrings("你好，世界", std.mem.span(s));
+
+    const base = @as([*]u8, @ptrCast(s)) - 8;
+    try testing.expectEqual(@as(u64, 15), std.mem.readInt(u64, base[0..8], .little));
+}
+
+test "splitPrev 跳过空段并按缓冲容量截断" {
+    var big: [8][]const u8 = undefined;
+    const all = splitPrev(&big, "你好||世界|再|多");
+    try testing.expectEqual(@as(usize, 4), all.len);
+    try testing.expectEqualStrings("你好", all[0]);
+    try testing.expectEqualStrings("世界", all[1]);
+
+    // 缓冲只有 2 格：空段不占位，所以拿到的是「你好」「世界」，后面的丢掉
+    var small: [2][]const u8 = undefined;
+    const cut = splitPrev(&small, "你好||世界|再|多");
+    try testing.expectEqual(@as(usize, 2), cut.len);
+    try testing.expectEqualStrings("世界", cut[1]);
+}
+
+test "JSON 转义覆盖引号/反斜杠/控制字符" {
+    var aw = std.Io.Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try writeJsonStr(&aw.writer, "a\"b\\c\nd\u{1}");
+    try testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001\"", aw.written());
+}

@@ -31,7 +31,27 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     b.step("run", "运行 aiime").dependOn(&run_cmd.step);
 
+    // --- C ABI：aiime.dll，给 WPF 壳的试打页 P/Invoke ---
+    // 不链 libc：DLL 只依赖 kernel32/ntdll，目标机不需要 VC++ 运行库，
+    // 这是"绿色单文件"的前提。
+    const capi_mod = b.createModule(.{
+        .root_source_file = b.path("src/capi.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    capi_mod.addImport("engine", engine_mod);
+
+    const dll = b.addLibrary(.{
+        .name = "aiime",
+        .root_module = capi_mod,
+        .linkage = .dynamic,
+    });
+    b.installArtifact(dll);
+
+    // 一个 test step 只能建一次，两个模块的测试都挂到它上面。
     const tests = b.addTest(.{ .root_module = engine_mod });
-    const run_tests = b.addRunArtifact(tests);
-    b.step("test", "引擎单元测试").dependOn(&run_tests.step);
+    const capi_tests = b.addTest(.{ .root_module = capi_mod });
+    const test_step = b.step("test", "引擎 + C ABI 单元测试");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(capi_tests).step);
 }

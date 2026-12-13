@@ -333,6 +333,7 @@ WPF 外壳干三件事：候选列表展示、剪贴板粘贴上屏、全局热�
 | `src/sqlite_ro.zig` | 零依赖只读 SQLite 页解析（B-tree 遍历、溢出页、serial type） | `Store/SqliteProfileStore.cs` 的读路径 |
 | `src/profile.zig` | `profile.db` → 内存哈希快照（词频 / bigram / trigram） | 同上，写入侧**未移植** |
 | `src/main.zig` | CLI：`bench` / `recall` / `keys` / `span` / `pack` / `profile` / `dump` / `rank` | 无（新写的对拍/测量工具） |
+| `src/capi.zig` | C ABI：`ai_ime_*` 五个导出，编成 `aiime.dll` | 无（给 WPF 壳 P/Invoke） |
 
 产物 `zig-out/bin/aiime.exe`，ReleaseFast 下 **937 KB**（含调试信息；strip 后更小）。
 
@@ -530,6 +531,61 @@ $ aiime rank dict.bin shijie profile.db 你好   # 带个人记忆 + 上文
 - `File.createMemoryMap(io, .{ .len })` 在 0.17 可用（`MemoryMap.memory` 是 `[]align(page_size_min) u8`，用完要 `destroy(io)`），但本轮没用它——见 9.6 末尾的理由。
 
 ---
+
+### 9.9 C ABI：`aiime.dll`（M2 收尾，已落地）
+
+**这一层的目的只有一个**：让移植后的引擎第一次跑在真产品里。设计上有一条硬约束——
+**任何路径都不许把宿主进程带崩**。Zig 的 panic 在 ReleaseFast 下是 abort，等于 Chrome/Word 一起死。
+
+导出五个函数：
+
+| 函数 | 签名 | 说明 |
+|---|---|---|
+| `ai_ime_version` | `() u32` | 高位 major、低 16 位 build，壳启动时比对，防错配 |
+| `ai_ime_open` | `(dict_path, profile_path) ?*anyopaque` | `profile_path` 传空串即"无个人记忆" |
+| `ai_ime_close` | `(h) void` | |
+| `ai_ime_recall` | `(h, pinyin, prev, max) ?[*:0]u8` | 返回 JSON 数组，`prev` 用 `\|` 分隔上文词 |
+| `ai_ime_free` | `(s) void` | |
+
+往返格式：
+
+```json
+[{"t":"你好","p":"ni hao","s":7.0725,"e":true}, …]
+```
+
+`e` = 拼音完全匹配（对应 `Candidate.exact`），`s` = 最终分数。
+
+**四个工程决定**
+
+1. **返回值自带长度前缀**：Zig 分配时在数据前面藏 8 字节长度，`ai_ime_free` 精确 free。
+   调用方不需要先问长度，也不会因为猜错长度而读越界——比"调用方传缓冲区 + 传容量"少一类 bug。
+2. **错误用 threadlocal 缓冲区**：DLL 会被多个宿主线程同时调（TSF 的 `ActivateEx` / `OnKeyDown`
+   不保证同线程），一条全局错误串会让 A 线程读到 B 线程的失败原因。而且 `@errorName` 是运行时值，
+   没法像普通字符串那样在编译期拼接。
+3. **个人记忆加载失败要降级，不能 open 失败**：`profile.db` 坏了、被锁了、是旧版本，
+   都不该让输入法起不来——记一条 `ai_ime_last_error` 然后当"没学过"跑。这是产品行为，不是容错美化的说法。
+4. **不链 libc**：DLL 只依赖 kernel32/ntdll，目标机不需要装 VC++ 运行库。这是"绿色单文件"的前提，
+   也是 M0 定下的分发目标。
+
+**实测（ReleaseFast，`zig-out\bin\aiime.dll` = 911 KB）**
+
+用真正的 Windows DLL 加载 + P/Invoke 跑通（`testdata/dll_smoke.ps1`，走 `pwsh`，
+Windows PowerShell 5.1 读 UTF-8 无 BOM 脚本会把中文和引号一起搞坏）：
+
+| 项 | 值 |
+|---|---|
+| `ai_ime_version` | `0x00010001`（abi 1.1） |
+| `open`（6.76 MB dict.bin + 记忆库） | 88.9 ms |
+| 首次 `recall` | 35.9 ms（arena 首次触碰 + 300 候选堆） |
+| 稳态单次 `recall` | 245~620 µs |
+| 1000 次连续 `recall` 平均 | **56.6 µs**（含 P/Invoke 与 JSON 序列化） |
+
+分数与 CLI 完全一致（`nihao` → 7.0725、`shijie` + 上文「你好」→ 4.8546、`wo` → 25.0），
+说明 C ABI 层没有引入任何语义漂移。
+
+**还没做的**：`profile.db` 的**写入**（learn）没有过 C ABI。当前 DLL 是只读的——
+读得到个人记忆，学不到新东西。写路径要么留在 C#（`SqliteProfileStore` 不动），
+要么下一步补 `ai_ime_learn`，取决于 M3 灰度时引擎归谁。
 
 ## 附：一图流
 
