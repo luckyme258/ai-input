@@ -6,3 +6,7 @@ zig-out/
 #   profile_big.db    ← python testdata/make_db.py big
 dict.bin
 testdata/profile_big.db
+
+# 例外：根 .gitignore 有一条 *.db，但这个小库是单测的输入，
+# 必须随仓库走（20 KB），否则克隆下来 zig build test 直接红。
+!testdata/profile.db
