@@ -1,0 +1,405 @@
+# 移植路线：ai-input → Zig + MyZig
+
+> 基线：`main` @ `6c73538`（2026-11-19）
+> 撰写：2026-12-13
+> 结论口径：**分层决策，不整体重写**。引擎换 Zig，TSF 外壳与候选窗保持现状，MyZig 只接管配套面板。
+
+---
+
+## 0. 一页结论
+
+| 层 | 现状 | 处置 | 一句话理由 |
+|---|---|---|---|
+| `AiIme.Core`（892 行） | C# 纯托管 | **换成 Zig**，先做可单测库，再考虑接入 | 全是字符与数字，零 Win32 依赖，可用现有测试对拍；顺带把词典从对象树换成扁平索引，首键延迟和内存都能降一个量级 |
+| `AiIme.Tsf`（2258 行） | C# comhost + COM | **不动**（短期）；长期若要去 .NET，用 **C++ + MIDL** 重写，不用 Zig 手写 Com | comhost 白送了 `DllGetClassObject`、编组、托管托管；手写 14 个 TSF vtable 的收益是“框架自证”，代价是宿主进程崩溃域 |
+| 候选窗（431 行） | 裸 Win32 + GDI | **不动**，最多改配色/圆角 | 它要活在别人的进程里、安全桌面上、没有消息循环；D3D/自绘框架在这里是负资产 |
+| `AiIme.Shell`（490 行 WPF） | 自包含单文件 156 MB | **换成 MyZig 面板** | 这是 MyZig 的正确定位：独立应用、读本地库、做可视化；顺带砍掉 155 MB |
+| 测试（629 行 xUnit） | 8 个测试文件 | **保留并加一层对拍脚本** | 移植期间它是唯一客观的等价性标准 |
+
+**净效果（按推荐路线走完 M4）**：输入法主体不再多一份 C# 引擎实现，学习数据格式不变，安装包少 155 MB，多一个原生面板；TSF 行为的回归风险接近零，因为它一行没动。
+
+---
+
+## 1. 现状基线（实测，非估计）
+
+### 1.1 代码构成
+
+| 项目 | 文件/行 | 关键内容 |
+|---|---|---|
+| `AiIme.Core` | 15 / 892 | TrieDictionary 176、SqliteProfileStore 230、CandidateRanker 71、CompositionState 61、PinyinSegmenter 61、其余为模型与接口 |
+| `AiIme.Tsf` | 27 / 2258 | CandidateWindow 431、KeyEventSink 422、EditSession 247、TsfRegistrar 248、AiImeTextService 149、CompositionComposer 146、`Com/*` 互操作声明约 470 |
+| `AiIme.Shell` | 10 / 490 | MainWindow 177 + 49 XAML、Win32GlobalHotkey 74、ClipboardPoster 68 |
+| `tests` | 8 / 629 | 切分、TriE、排序、学习、SQLite、状态机 |
+
+### 1.2 运行时形态
+
+- **TSF 外壳**：`EnableComHosting` 的框架依赖 COM 组件，目标机必须有 .NET 8 运行时；注册做两件事——写 `HKLM\SOFTWARE\Classes\CLSID\{…}\InprocServer32` 指向 `AiIme.Tsf.comhost.dll`（`ThreadingModel=Both`），再 `CoCreateInstance(CLSID_TF_InputProcessorProfiles)` 调 `Register` + `AddLanguageProfile`。
+- **WPF 外壳**：自包含单文件约 156 MB，只承担“候选列表 + 剪贴板粘贴 + 全局热键唤起”的原型职责。
+- **候选窗**：`WS_POPUP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，GDI 绘制，**不另起消息循环**，选词完全靠 `ITfKeyEventSink` 的按键，窗口只做静态展示。
+
+### 1.3 引擎的关键事实（决定移植难度）
+
+| 事实 | 数值/细节 | 对移植的意义 |
+|---|---|---|
+| 词典规模 | 89,582 条（`common-mit.tsv` 78,204 + `hsk-basic.tsv` 11,378），2.2 MB TSV | 全量加载可行，但必须换数据结构 |
+| 索引 | 两棵字符 Trie：全拼（音节用 `\0` 分隔）+ 首字母 | 分隔符让“整词前缀”在字节序上也连续 → 可换成排序数组 |
+| 切分 | 最长匹配，音节上限 6，`a/o/e` 可单字成节；输入含空格直接按空格切 | 纯 ASCII 逻辑，字节级可 1:1 移植 |
+| 召回 | 全拼优先；**仅当全拼 0 命中**才走首字母兜底；按词去重、按基础词频降序、上限 300 | 兜底顺序和 300 上限是行为的一部分，必须保真 |
+| 排序 | `1.0·基础频 + 2.0·个人频 + 1.5·(log10(1+bigram)+log10(1+trigram)) + 0.8·会话近期 + 1.0·模型分` | 权重是 `init` 属性，等于配置项；`.NET OrderByDescending` 是**稳定排序** |
+| 存储 | SQLite 三张表：`word_freq(word,freq,updated_at)`、`bigram(prev,next,count)`、`trigram(w1,w2,next,count)` | 表结构必须原样保留 = 用户升级不丢学习数据 |
+| 并发 | 我 grep 过整个 Store：**没有 `PRAGMA`，没有 busy_timeout** | 每个宿主进程各载一份 DLL、各开一个连接写同一文件 → 潜在 `SQLITE_BUSY`，这是现存隐患 |
+
+---
+
+## 2. 判定标尺
+
+先立三条尺子，后面的每个结论都能回到这里：
+
+1. **跑在谁的进程里？** 进程内（宿主应用）→ 崩溃域是别人，任何“框架级”能力都要重新评估；独立进程 → 随便用。
+2. **每键预算多少？** 按键回调的体感阈值约 10 ms。这条线以内只允许纯计算和一次批量查询，不允许创建设备、解析文件、逐条 SQL。
+3. **能不能单测？** 能 → 换语言成本只是重写；不能（依赖 COM/Win32 时序）→ 换语言等于重新踩坑。
+
+按这三条尺子，四层的结论已经注定：Core 三条全过，候选窗三条全不过，TSF 卡在第 1 和第 3 条。
+
+### 2.1 MyZig 的边界（重要）
+
+MyZig（zcat 0.17.1）是**应用框架**，不是进程内控件库。它的形态是：自建 `WS_OVERLAPPEDWINDOW`（含自绘标题栏 `WM_NCCALCSIZE`）、自带 `App.run()` 消息循环与 `SetTimer`、D3D11 交换链 + 场景树 + 脏区 diff、`theme.zig` 里明确写着“透出桌面要换呈现架构（DComp）”。
+
+这套东西放在**独立 exe** 里是优势（0.66 MB、PerMonitorV2、暗色主题、虚拟列表、IME 输入框都验过）；放进**in-proc COM 组件**里就全是错配。这条边界决定了第 3.2/3.3/3.4 节的分工。
+
+---
+
+## 3. 分层迁移矩阵
+
+### 3.1 Core：换，且顺手改数据结构
+
+#### 3.1.1 文件级映射
+
+| 现有（C#） | 目标（Zig） | 变化 | 理由 |
+|---|---|---|---|
+| `Models/Candidate.cs` `InputContext.cs` | `engine/model.zig` | class → struct，字符串改 `[]const u8`（UTF-8）+ arena 持有 | 消除 GC 与逐条分配；候选列表每键重建，必须零堆分配 |
+| `Dictionary/TrieDictionary.cs` | `engine/dict.zig` | **Trie → 排序键数组 + 前缀区间二分** | 见 3.1.2 |
+| `Composition/PinyinSegmenter.cs` | `engine/segment.zig` | 逐行等价移植（最长匹配 6、`a/o/e` 单节、空格分段） | 纯 ASCII，字节级 1:1；无收益的改动只会引入偏差 |
+| `Composition/CompositionState.cs` | `engine/composition.zig` | 等价移植；候选数组改为调用方提供的缓冲 | 这是最热的一条路径，避免每键 malloc |
+| `Ranking/CandidateRanker.cs` | `engine/rank.zig` | 权重与公式原样；**排序改稳定排序或加序号 tie-break** | .NET 的 `OrderByDescending` 稳定，`std.sort` 不稳定，不处理会出现“同分候选顺序漂移” |
+| `Learning/HabitLearner.cs` `UserProfileStore.cs` | `engine/learn.zig` | 接口保留，实现换 | 学习语义（纠正加权、衰减）是产品资产 |
+| `Store/SqliteProfileStore.cs` | `engine/store.zig` | **SQLite 保留**（amalgamation 由 `zig cc` 编入） | 数据兼容优先于自研存储；另补 `WAL + busy_timeout` |
+| `Prediction/*` | `engine/predict.zig` | 只保留 vtable 形状与 `Null` 实现 | 接口是给 V3 小模型预留的，不能在这一轮丢掉 |
+| `EngineFactory.cs` `DictPaths.cs` | `engine/root.zig` | 组装点 + 词典路径解析（`anchorDirectory` 在 comhost 下可能为空，这个坑要照抄） | 外壳传锚点目录的行为必须一致 |
+
+#### 3.1.2 为什么 Trie 要换成“排序数组 + 前缀区间”
+
+现在的索引是“每个字符一个 `Dictionary<char, Node>`”的对象树。89,582 条词、音节串平均 8~10 字符，节点数是百万级，每个节点一个对象头 + 一个字典 + 一个 `List<Candidate>`。C# 里这叫能用，Zig 里照抄就是自找麻烦：指针追逐对缓存极不友好、每个节点都要单独分配、首键要现场解析 2.2 MB TSV 建树。
+
+关键观察：**原设计已经用了 `\0` 作音节分隔符**（`pinyin.Replace(' ', '\0')`）。这意味着
+
+- 全拼键 `"ni\0hao"` 的所有扩展（`"ni\0hao\0ma"`、`"ni\0hao\0ma\0…"`）在字节序上是**连续区间**；
+- 末音节未拼完时的“整棵子树”也正是同一前缀的连续区间。
+
+所以一棵 Trie 能做的事，一个按字节序排好的 `(key, word, freq)` 数组加两次二分全都能做：定位下界、线性扫描区间、末音节用前缀区间、首字母索引单独一个数组。收益是三重：内存从“百万节点对象”降到“每词 12~16 字节索引 + 键区”，首键从“解析 + 建树”降到“mmap 一个预编译文件”，并且天然可做 `dict.bin` 预热缓存。
+
+保真要照抄的两点：同词多读音**只保留第一条**（`Insert` 里的去重），区间内**按基础词频降序**取前 300（现在的实现是先排序再 `Take(MaxRecall)`，顺序影响结果）。
+
+#### 3.1.3 存储层：保留 SQLite，但补三个 PRAGMA
+
+表结构一行不改（`word_freq` / `bigram` / `trigram`），这样现有用户的学习记录直接可用。要补的是并发正确性：
+
+| 项 | 现状 | 目标 | 理由 |
+|---|---|---|---|
+| `journal_mode` | 默认 rollback | `WAL` | 多进程（Chrome/Word/explorer 各一份 DLL）读写同一文件，WAL 下读不阻塞写 |
+| `busy_timeout` | 未设（默认 0） | 2000 ms | 上屏写词频是后台动作，宁可等也不要失败丢学习 |
+| `synchronous` | 默认 FULL | `NORMAL`（WAL 下安全） | 按键路径上的写不应拖到磁盘同步 |
+
+另外 `Rank` 里“每键三次批量查询”的设计（词频 IN、bigram、trigram）必须保留——`docs/TSF联调手册.md` 9.10 记过“逐条读库导致按键卡顿”，这是踩过的坑，不是优化建议。
+
+#### 3.1.4 Zig 化的三个真实差异（不是风格问题）
+
+| 差异 | 具体表现 | 处理 |
+|---|---|---|
+| **UTF-16 ↔ UTF-8** | 词典是 UTF-8；TSF 的 `ITfRange::SetText` 要 UTF-16；候选词里可能出现 emoji（代理对） | 引擎内部一律 UTF-8，边界处 `std.unicode` 转换；禁止按 `u16` 下标切中文 |
+| **panic = 崩宿主** | ReleaseFast 关掉安全检查后，越界是 UB；保留 ReleaseSafe 则 panic 直接冒泡进 Chrome | 热路径全量手写边界检查 + fuzz 词典解析 + 候选窗/按键路径 `catch` 到底；把“不 panic”当硬指标写进验收 |
+| **无 GC** | 每键一条候选列表，C# 靠 GC 兜底，Zig 不能 | 引擎实例持有一块固定 arena，每键 `reset` 后重建；候选数组容量按 MaxRecall=300 预留 |
+
+#### 3.1.5 对外接口：C ABI 先行
+
+Core 的 C# 接口（`IPinyinDictionary` / `IUserProfileStore` / `ILanguagePredictor`）在 Zig 里用 vtable 结构体表达即可，但**对外的第一层应该是 C ABI**，理由是可灰度：
+
+- `ai_ime_create(anchor_dir, opts) -> handle`
+- `ai_ime_recall(handle, pinyin_utf8, ctx, out_candidates) -> count`
+- `ai_ime_commit(handle, word_utf8)` / `ai_ime_clear(handle)` / `ai_ime_decay(handle, factor)`
+- `ai_ime_destroy(handle)`
+
+有了这层，M3 阶段可以做成“Zig 引擎 / 原 C# 引擎双跑对比”：同一串按键喂两边，比候选文本序列。跑够样本再切换，出问题一条开关回退。这比“一次换掉再联调”便宜一个数量级。
+
+**估时**：892 行 → 约 1600 行 Zig（含 dict.bin 预编译与测试），业余 12~15 天。
+
+---
+
+### 3.2 TSF 外壳：不动；要去 .NET 就换 C++，不要用 Zig 手写 COM
+
+#### 3.2.1 comhost 现在替你做的事
+
+这三件在 C# 版本里是“免费”的，在 Zig 版本里全要自己实现：
+
+1. `DllGetClassObject` + `IClassFactory` 导出（宿主只认这三个符号）；
+2. 托管对象 ↔ COM 接口的编组与生命周期（含 `AddRef`/`Release`、跨公寓调用）；
+3. 注册表 `InprocServer32` 的 HostingModel 约定，让 `regsvr32` 之外的注册路径也能工作。
+
+#### 3.2.2 三个选项对比
+
+| 选项 | 产物 | 目标机依赖 | 工作量 | 崩溃风险 | 适用前提 |
+|---|---|---|---|---|---|
+| **A. 保持 C#**（推荐短期） | comhost DLL | .NET 8 运行时 | 0 | 已稳定（v58） | 现在就想要面板与引擎收益 |
+| **B. C++ 壳 + MIDL + Zig 引擎静态链接**（推荐长期） | 原生 DLL，1~3 MB | 无 | 15~20 人日 | 中（接口由 MIDL 生成，vtable 不会错） | 必须接受 CI 出包（需要 Windows SDK） |
+| **C. Zig 手写 vtable** | 原生 DLL，<1 MB | 无 | 30~40 人日 | **高** | 只有“验证 Zig 能写 TSF 服务”本身是目标时才做 |
+
+选 B 而不是 C 的核心理由：TSF 的接口定义在 `msctf.h` 里是 C++ 接口（需要 MIDL/Windows SDK 才能正确绑定），手写 14 个 vtable 等于把编译器本来能校验的东西交给运行时。而这两个方案的产物体积差不到 2 MB，用户感知为零。
+
+#### 3.2.3 如果走 B，界面清单（也是 C 的成本清单）
+
+| 接口 | 作用 | 备注 |
+|---|---|---|
+| `ITfTextInputProcessor` | 激活/停用 | 入口，必须 |
+| `ITfKeyEventSink` | 按键分流 | 422 行的逻辑照搬，COM 外壳重写 |
+| `ITfThreadFocusSink` | 焦点切换时清状态 | 手册记过“结束残留区间” |
+| `ITfCompositionSink` | 区间被外部终止 | 现在留白（`OnCompositionTerminated` 未做） |
+| `ITfEditSession` | 读写宿主文档的唯一合法通道 | 请求必须走 `RequestEditSession` |
+| `ITfContext` / `ITfRange` / `ITfContextComposition` / `ITfInsertAtSelection` / `ITfContextView` | 区间、光标矩形、插入 | 光标矩形退化检测在这里 |
+| `ITfKeystrokeMgr` / `ITfSource` | 挂 sink | 建议接口 |
+| `ITfInputProcessorProfiles` / `ITfCategoryMgr` | 注册与类别 | 只在注册工具里用 |
+| `DllGetClassObject` / `IClassFactory` | 导出 | 三个符号，别忘 `DllCanUnloadNow` |
+
+#### 3.2.4 重写会重新踩的坑（来自手册 9.x，逐条对应）
+
+| 手册条目 | 现象 | 重写时的对应动作 |
+|---|---|---|
+| 9.1 | 折叠光标的零高矩形被误判为空 / 退化角落矩形被当成有效位置 | `CaretRectSession` 的退化判定要原样搬，否则候选窗乱飘 |
+| 9.2 | 类背景擦除 + 屏幕 DC 分块绘制导致闪烁 | 候选窗整窗一次 `BitBlt`，类不带背景刷 |
+| 9.3 | 无音节切分导致连续拼音 0 命中、裸前缀带出整棵子树 | 切分 + MaxRecall 上限，缺一个就是卡顿 |
+| 9.5 | 在 `WM_PAINT` 里再 `Invalidate` → 无限重绘 | 不要在 paint 里请求重绘 |
+| 9.6 / 9.7 | composition 区间生命周期：指针复用陈旧区间；保持区间为空直到提交 | 区间对象的拥有关系要重新设计 |
+| 9.9 | Home/End、Shift 中英切换与按键卡顿 | 放行规则 + 批量读库 |
+| 9.10 | 扩词/排序每键批量读库 | 见 3.1.3 |
+
+这 8 条是“钱已经花过一遍”的部分。选项 C 的成本里，至少一半是重新发现它们。
+
+---
+
+### 3.3 候选窗：明确不动
+
+`CandidateWindow.cs` 431 行，是最不该碰的一块。四条理由：
+
+1. **它在别人的进程里**：Chrome、Office、记事本各一份。任何“框架初始化”（D3D 设备、着色器编译、字体图集）都要在这个进程里付一次钱；
+2. **安全桌面**：UAC 提示、登录界面这类上下文里 D3D 不可靠，GDI 永远可用；
+3. **没有自己的循环**：TSF 回调跑在宿主 UI 线程，窗口靠宿主的消息泵驱动 `WM_PAINT`。MyZig 的 `App.run()` 是自建循环，硬塞进来要么两个循环打架，要么把框架拆成半个库；
+4. **它是 9 行文字**：现状 0.2 ms 级，换 GPU 路径是负优化。
+
+**可以顺手改的（低成本、纯外观）**：
+
+| 项 | 做法 | 收益 |
+|---|---|---|
+| Win11 圆角 | `DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)` | 一行，和系统输入法观感对齐 |
+| 跟随系统主题 | 读 `AppsUseLightTheme` 决定两套配色 | 暗色下不再刺眼 |
+| 字体 | 保持 GDI，但字体族按 `GetStockObject(DEFAULT_GUI_FONT)` 改为「微软雅黑 UI 11pt」 | 中文乘号/引号不再崩字 |
+
+---
+
+### 3.4 Shell → MyZig 面板：MyZig 唯一该来的地方
+
+#### 3.4.1 现状与目标
+
+WPF 外壳干三件事：候选列表展示、剪贴板粘贴上屏、全局热键唤起。它的历史使命是 V1 原型；TSF 跑通之后，**“上屏”已经不需要它了**，它剩下的真实价值是“能看到、能管理学习数据”。这正是面板该做的事。
+
+| 视图 | 内容 | 数据来源 | MyZig 控件 |
+|---|---|---|---|
+| 概览 | 词条数、已学词数、bigram/trigram 条数、最近 7 天上屏数、衰减开关状态 | 只读 SQLite | 卡片 + 大数字 |
+| 词库浏览 | 89k 词的虚拟列表 + 拼音/汉字搜索（复用面板现有的 `filter`） | `data/dict/*.tsv` | `vlist` + `textfield` |
+| 学习数据 | 个人词频 Top 200、搭配 Top 100、单条删除、清空、手动衰减 | `word_freq` / `bigram` / `trigram` | `vlist` + `table` + `modal` 确认 |
+| 设置 | 中英切换键、候选页大小（5/7/9）、学习开关、隐私开关 | 与 TSF 共享的配置 | `select` / `toggle` / `segmented` |
+| 关于 | 版本、许可（AGPL / 词典 MIT）、数据目录 | 静态 | 文本 |
+
+**关键点**：这个面板**不需要文件对话框、不需要多窗口、不需要透明浮层**——恰好绕开 MyZig 当前的三块短板。它只需要虚拟列表 + 输入框 + 弹窗确认，这三样 `vlist` / `textfield` / `modal` 都验过了。
+
+#### 3.4.2 为什么值得换
+
+| 指标 | WPF 自包含 | MyZig |
+|---|---|---|
+| 发布体积 | ~156 MB | <1 MB（zcat 参照 0.66 MB） |
+| 启动 | 秒级（.NET 冷启动） | 毫秒级 |
+| 高 DPI | WPF 自己一套 | PerMonitorV2 + 逻辑像素 |
+| 主题 | 系统跟随 | 暗色一套，风格与其它自研客户端一致 |
+| 依赖 | .NET 8 运行时（自包含则 156 MB） | 无 |
+
+#### 3.4.3 与 TSF 的耦合面（只有一个，但要设计对）
+
+面板与 TSF **只通过 SQLite 文件耦合**，不共享进程、不共享内存。约束：
+
+- 面板对学习表**只读**；所有写入由 TSF 侧完成（避免两个写者）；
+- 面板的“清空/删除/衰减”写成**请求文件**（或 SQLite `pending_ops` 表），TSF 下次激活时执行 → 避免并发写；
+- 配置（页大小、切换键）放同一库的 `settings` 表，面板可写、TSF 只读，短事务即可。
+
+如果不做这层约束，就会出现“面板正在清空，Chrome 里正好上屏一个词”的竞态——这是移植引入的**新**问题，C# 单体外壳时代不存在。
+
+**估时**：800~1200 行 Zig，5~7 天（含 `vlist` 三列与搜索）。
+
+---
+
+## 4. 迁移后必须逐字对齐的行为清单
+
+移植不是“功能差不多”，下面这些是**行为契约**，对拍脚本要覆盖：
+
+| 编号 | 行为 | 为什么必须一致 |
+|---|---|---|
+| B-1 | 全拼优先，0 命中才走首字母 | 否则 `sj` 的候选集和顺序全变 |
+| B-2 | 单次召回上限 300，按基础词频降序取 top-300 | 影响长前缀下的候选排名。**注意**：C# 是 Trie 深度优先收满 300 条再排序，取的是"遍历顺序前 300"；Zig 侧取的是"词频前 300"——这是**有意改进**，不是等价复现，已登记在 §9.3 |
+| B-3 | 同词多读音只留第一条 | 影响 `base_freq` 取值 |
+| B-4 | 排序公式五路权重与 `log10(1+n)` | 用户能感知“常用词不往前跑” |
+| B-5 | 同分候选的先后顺序 | 视觉上"顺序乱跳"最招骂。C# 的 `.OrderByDescending` 依赖 Dictionary 迭代顺序，**无法逐位复现**；Zig 侧规则显式定为"基础词频降序 → 同分保持键序扫描顺序"，并在 `dict.zig` 注释里写明（见 §9.3） |
+| B-6 | 切分规则：最长 6、`a/o/e` 单节、空格分段 | `xian` 到底是 `xi+an` 还是 `xian` |
+| B-7 | 空 composition 时退格/回车/方向键必须放行宿主 | 不放行就是“打不了字” |
+| B-8 | Ctrl/Alt 组合一律透传 | 全选/复制/粘贴被吃掉是致命 bug |
+| B-9 | 上屏后清空状态机与候选窗 | 残留候选会串到下一个应用 |
+
+对拍方法：把现有 8 个测试文件的输入输出导出成 JSON 快照（一次性脚本），Zig 侧跑同一批输入比对；再加一条“按键序列录制回放”——用 `diag/` 下现成的探针录 200 组真实击键，两边逐帧比候选文本。
+
+---
+
+## 5. 分阶段计划
+
+| 阶段 | 交付物 | 验收标准 | 回滚点 | 估时 |
+|---|---|---|---|---|
+| **M0 基线** | 测试快照 JSON、200 组击键录制 | 快照能在 C# 侧重放通过 | 无（纯采集） | 2 天 |
+| **M1 引擎只读** | `dict.zig` + `segment.zig` + `rank.zig` + CLI 对拍工具 | B-1~B-6 全绿；首键 <5 ms；内存 <40 MB | 不动现有代码 | 6~8 天 |
+| **M2 引擎存储** | `store.zig` + `learn.zig`，WAL/busy_timeout | B-4/B-5 全绿；现有 sqlite 文件直接可读 | 同上 | 4~5 天 |
+| **M3 C ABI 灰度** | `ai_ime_*` 导出 + C# 侧开关双跑 | 同按键序列两边候选文本 100% 一致，连跑 3 天无差异 | 一个配置项切回 C# 引擎 | 5 天 |
+| **M4 面板** | MyZig `aiime-panel.exe`，五个视图 | 89k 词条滚动 60 fps；面板不写学习表；体积 <1 MB | 保留 WPF 一个版本 | 5~7 天 |
+| **M5 去 .NET（可选）** | C++ + MIDL 壳 + Zig 静态链接，CI 出包 | 8 条时序坑回归全过；无 .NET 依赖 | 保留 comhost 版本 | 15~20 天 |
+
+顺序的理由：**先拿确定性收益（引擎可测、面板减重），后碰不确定性（TSF 时序）**。M1~M3 全程不动现网输入法；M4 是纯增量；M5 才动核心链路，且此时引擎已经被对拍验证过三个月。
+
+---
+
+## 6. 风险登记册
+
+| 编号 | 风险 | 影响 | 概率 | 缓解 |
+|---|---|---|---|---|
+| R-1 | Zig 侧重路径 panic → 崩宿主 | Chrome/Office 被带崩 | 中 | ReleaseFast + 手写边界检查 + fuzz 词典/输入 + 所有 COM 回调 `catch` |
+| R-2 | 手写 COM vtable 顺序错 | 宿主进程崩溃，且难定位 | 高（仅选项 C） | 走选项 B，用 MIDL 生成；若走 C，先做 30 行最小 TIP 打样 |
+| R-3 | SQLite 多进程并发写 | 学习数据丢失、按键卡顿 | 高（现存） | WAL + busy_timeout + 单写者（见 3.4.3） |
+| R-4 | 按键延迟超预算 | 打字顿挫，用户直接卸载 | 中 | 三次批量查询 + 词典 mmap + 面板不做写者 |
+| R-5 | 安全桌面/受限宿主 | UAC、登录界面无候选 | 低 | 候选窗保持 GDI，不在 DLL 里建 D3D |
+| R-6 | 许可边界 | AGPL 传染、词典声明缺失 | 中 | 引擎与外壳同仓同协议；词典单独 `THIRD_PARTY_NOTICES`；移植文档与源码一起分发 |
+| R-7 | 注册与升级 | 版本共存、卸载残留、输入法列表不刷新 | 中 | 保持 CLSID/profile GUID 不变；安装器做“先卸后装”；文档保留 `ctfmon` 重启步骤 |
+| R-8 | 对拍样本不足 | 差异在真实语料里才暴露 | 中 | M0 的 200 组击键覆盖：单字、长词、首字母、混合中英、标点、退格边界 |
+
+---
+
+## 7. 不做什么（Non-goals）
+
+- 不用 MyZig 画候选窗；
+- 不用 MyZig 或 Zig 重写 TSF 外壳（选项 C 除外，且不作为产品路线）；
+- 不改 SQLite 表结构、不改 `data/dict` 的 TSV 格式、不改 CLSID / profile GUID；
+- 不在这一轮接本地小模型（`ILanguagePredictor` 只保留接口形状）；
+- 不做“输入法设置向导/皮肤系统”——面板只做能看到的数据。
+
+---
+
+## 8. 需要你拍板的 5 件事
+
+| # | 决策 | 选项 | 结论 |
+|---|---|---|---|
+| 1 | 面板范围 | 只读概览 / +词库浏览 / +学习管理 | **待定** |
+| 2 | 是否去 .NET | 短期不去 / M5 去 / 现在就上 | 未定（M1~M3 不需要） |
+| 3 | WPF 是否立刻删 | 保留一个版本 / 直接删 | **已定：保留到"试打页"验收后再退役** |
+| 4 | 发布形态 | 安装器 / 绿色目录 | **未定**（M0 再定，见 §9.5） |
+| 5 | 仓库结构 | 同仓 `zig/` 子目录 / 独立仓 | **已定：同仓 `zig/`** |
+
+已拍板的还有两条：目标 = **能分发给别人**（所以路线必须是 M0→M5，不能停在演示）；第一步 = **直接开 Zig 引擎（M1）**，不先做 M0 快照。
+
+---
+
+## 9. M1 实现记录与实测（Zig 0.17.1，已完成首轮）
+
+### 9.1 落地了什么
+
+`zig/` 子目录，5 个源文件 + 1 个 CLI，`zig build test` **12 个单元测试全绿**：
+
+| 文件 | 内容 | 对应 C# |
+|---|---|---|
+| `src/model.zig` | `Candidate` / `Source` / `InputContext.tail(n)` | `Models/Candidate.cs`、`Models/InputContext.cs` |
+| `src/segment.zig` | 477 音节表二分、最长匹配、`joinKey`（`\0` 分隔） | `Composition/PinyinSegmenter.cs` |
+| `src/dict.zig` | TSV 加载、扁平键索引（`pfx`+`key`+`base`+`idx`）、top-300 最小堆召回 | `Dictionary/TrieDictionary.cs` |
+| `src/rank.zig` | 五路权重公式，`Store` 为零值桩（M2 换 SQLite） | `Ranking/CandidateRanker.cs` |
+| `src/main.zig` | CLI：`bench` / `recall` / `keys` / `span` | 无（新写的对拍/测量工具） |
+
+产物 `zig-out/bin/aiime.exe`，ReleaseFast 下 **937 KB**（含调试信息；strip 后更小）。
+
+### 9.2 实测数字（ReleaseFast，本机 Windows）
+
+词典 89,582 词条 / 2.21 MB TSV。
+
+| 阶段 | 耗时 | 说明 |
+|---|---|---|
+| 解析 TSV | 20~26 ms | 字段切分 + arena 复制 |
+| 建索引 | 72~110 ms | 89,582 条键 ×2（全拼 + 首字母），`pfx` 打包 |
+| 排序键区 | **244~258 ms** | 两次 89,582 元素排序，**当前加载的主要开销** |
+| 合计加载 | 340~380 ms | 每次进程启动一次（C# 侧是首次按键惰性加载） |
+
+召回 + 排序（200 次平均）：
+
+| 查询 | 命中 | 键区区间 | 耗时 |
+|---|---|---|---|
+| `nihao` | 1 | 1 | 0.9 µs |
+| `shijie` | 27 | 32 | 10 µs |
+| `ceshi` | 6 | 7 | 1.6 µs |
+| `a` | 300 | 875 | 480 µs |
+| `zhong` | 300 | 794 | 1.0 ms |
+| `w` | 300 | 3,507 | 1.6 ms |
+
+结论很干脆：**多字母输入是亚微秒~10 微秒级，单字母首键是 0.5~1.6 毫秒级**。首键慢不是 Zig 慢，是"从 3,500 条同前缀候选里选词频前 300"这件事本身的成本——每次替换都要一次随机访存（`entries[idx]`）+ 一次哈希（去重）+ 一次堆下沉。
+
+### 9.3 已登记的三处"有意偏离"
+
+1. **B-2 top-300 的选法**：C# 是 Trie 深度优先收满 300 条再排序（取"遍历顺序前 300"）；Zig 取"词频前 300"。后者对用户更好，但对拍会出现"同前缀下候选集合不同"，必须登记为差异而不是 bug。
+2. **B-5 同分顺序**：C# 依赖 `Dictionary` 迭代顺序，不可复现；Zig 定为"词频降序 → 同分保持键序扫描顺序"，用 `pdq`（不稳定排序），结果是确定的但与 C# 不一致。
+3. **首字母兜底的去重集合**：用 64 KB 栈上 `FixedBufferAllocator` 的哈希表，容量不够时**静默放弃去重**（只会多几个同词候选，不会错位）。
+
+### 9.4 性能上踩到的三个真坑（留给 M2）
+
+1. `std.mem.sort` 在 0.17 是**稳定块排序**，对 40 字节结构体排 89k 元素要 240 ms；换 `std.mem.sortUnstable`（pdq）差别不大——真正的解法是 M2 的**预编译 dict.bin + mmap**，把排序彻底搬出启动路径。
+2. 一开始用"降序数组插入"维护 top-300，单字母前缀下每次替换要搬 16 KB（实测 700 µs~1.5 ms）；改**最小堆**后降到 480 µs（`a`）/1.6 ms（`w`）。
+3. 召回时若用 `startsWith` 逐条判断前缀，每条都要解引用键字节（随机访存）；改成**二分求 `[key, key+0xFF)` 区间**后热循环只剩浮点比较。
+
+### 9.5 下一步（M2 之前必须先做的一件小事）
+
+单字母首键 0.5~1.6 ms 对"能分发给别人"是够用的（远低于人的感知阈值 100 ms，也不影响连打），但它是**每次上屏后的第一次按键**，会叠加 SQLite 查询。建议 M2 之前加一张**按前缀预算好的 top-300 表**（对 1~2 字母的前缀各存一份，约 400 个前缀 × 300 条 × 4 字节索引 ≈ 480 KB），把首键压到 10 µs 级。这也顺手解决了发布形态的问题：`dict.bin` 里既有索引也有热门前缀表，绿色目录直接可用。
+
+### 9.6 Zig 0.17.1 的 API 变更（踩过的，直接记下来）
+
+- `Build` 没有 `b.args` 字段了，`run` step 不能转发参数；要带参直接跑 `zig-out\bin\aiime.exe`。
+- `zig build -Doptimize=ReleaseFast` 报 `invalid option: "optimize"`；现在用 `-Drelease=true`（配合 `standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast })`）。
+- `std.ArrayListUnmanaged(T){}` 不再合法，必须 `var x: std.ArrayListUnmanaged(T) = .empty;`。
+- `std.mem.trimRight` 改名 `trimEnd`；只有 `trimStart/trimEnd/trim`。
+- 多行字符串字面量（`\\`）里**不能出现字面 Tab**，否则报 `string literal contains invalid byte: '\t'`。
+- `Dir.writeFile(io, .{ .sub_path, .data })`、`Dir.realPath(io, buf)` 都多了一个 `io` 参数；`realPath` 返回长度而非切片。
+- 返回 `alloc` 分配的切片时，别把 `ArrayList` 的 `items.len` 缩小后返回——调用方 `free` 会因"长度与分配不符"panic；用 `alloc.dupe` 给一段定长拷贝。
+- `std.sort.lowerBound(T, items, ctx, cmpFn)` 的 `cmpFn` 签名是 `fn (@TypeOf(ctx), T) std.math.Order`（比较 key 与 item，不是 item 与 item）。
+
+---
+
+## 附：一图流
+
+```
+宿主进程（Chrome / Word …）
+├─ AiIme.Tsf（不变，C# 或未来的 C++ 壳）
+│   ├─ KeyEventSink ──────────┐ 按键
+│   ├─ EditSession ───────────┤ 读写文档
+│   └─ CandidateWindow（GDI，不变）
+└─ 引擎（M3 起可切 Zig）
+    ├─ dict（排序数组 + mmap）
+    ├─ segment / composition / rank
+    └─ store（SQLite + WAL）──┐
+                              │ 只通过库文件耦合
+独立进程 aiime-panel.exe（MyZig）│
+    └─ 概览 / 词库 / 学习 / 设置 ┘（只读，写操作走 pending_ops）
+```
