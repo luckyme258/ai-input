@@ -34,6 +34,9 @@ const usage =
     \\  aiime span   <词典目录|tsv|bin> <拼音>        单次召回的耗时拆解
     \\  aiime keys   <词典目录|tsv|bin>               逐字击键回放
     \\  aiime pack   <词典目录|tsv> <输出.bin>        预编译词典（绿色分发形态）
+    \\  aiime profile <profile.db>                    读用户记忆库，打印规模/抽样/查询耗时
+    \\  aiime dump   <profile.db> <表名>              按 rowid 顺序导出整表（对拍用）
+    \\  aiime rank   <词典> <拼音> [profile.db] [上文词...]  带个人记忆的排序（省略 db 即纯静态）
     \\
 ;
 
@@ -71,6 +74,16 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "pack")) {
         if (argv.len < 4) return usageErr(io, "pack 需要源词典路径与输出 .bin 路径");
         try runPack(io, gpa, arena, argv[2], argv[3], w);
+    } else if (std.mem.eql(u8, cmd, "profile")) {
+        if (argv.len < 3) return usageErr(io, "profile 需要 profile.db 路径");
+        try runProfile(io, gpa, argv[2], w);
+    } else if (std.mem.eql(u8, cmd, "dump")) {
+        if (argv.len < 4) return usageErr(io, "dump 需要 profile.db 路径与表名");
+        try runDump(io, arena, argv[2], argv[3], w);
+    } else if (std.mem.eql(u8, cmd, "rank")) {
+        if (argv.len < 4) return usageErr(io, "rank 需要词典路径与拼音");
+        const db_path: ?[]const u8 = if (argv.len >= 5) argv[4] else null;
+        try runRank(io, gpa, arena, argv[2], argv[3], db_path, argv[5..], w);
     } else {
         try w.writeAll(usage);
     }
@@ -194,6 +207,88 @@ fn runBench(
     });
 }
 
+fn runProfile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, w: *std.Io.Writer) !void {
+    const p = try engine.Profile.load(gpa, io, path);
+    defer {
+        p.deinit();
+        gpa.destroy(p);
+    }
+
+    try w.print("profile.db {d:.2} MB｜word_freq {d}｜bigram {d}｜trigram {d}｜加载 {d:.2} ms\n", .{
+        @as(f64, @floatFromInt(p.stats.bytes)) / (1024.0 * 1024.0),
+        p.stats.words,
+        p.stats.bigrams,
+        p.stats.trigrams,
+        p.stats.load_ms,
+    });
+
+    // 查询耗时：取真实存在的键，跑 10 万次看单次成本
+    var probe_word: []const u8 = "你好";
+    var it = p.word_freq.iterator();
+    if (it.next()) |kv| probe_word = kv.key_ptr.*;
+
+    var probe_bg: [2][]const u8 = .{ "你好", "世界" };
+    var bit = p.bigram.iterator();
+    if (bit.next()) |kv| {
+        const k = kv.key_ptr.*;
+        if (std.mem.indexOfScalar(u8, k, 0)) |sep| {
+            probe_bg = .{ k[0..sep], k[sep + 1 ..] };
+        }
+    }
+
+    const iters: usize = 100_000;
+    var sink: u64 = 0;
+    var i: usize = 0;
+
+    var t0 = nowNs(io);
+    while (i < iters) : (i += 1) {
+        sink +%= @intFromFloat(p.wordFreq(probe_word));
+    }
+    var t1 = nowNs(io);
+    const wf_us = us(@divTrunc(t1 - t0, @as(i96, @intCast(iters))));
+
+    t0 = nowNs(io);
+    i = 0;
+    while (i < iters) : (i += 1) {
+        sink +%= p.bigramCount(probe_bg[0], probe_bg[1]);
+    }
+    t1 = nowNs(io);
+    const bg_us = us(@divTrunc(t1 - t0, @as(i96, @intCast(iters))));
+
+    try w.print("抽样：词频「{s}」= {d:.4}｜bigram「{s}/{s}」= {d}\n", .{
+        probe_word, p.wordFreq(probe_word), probe_bg[0], probe_bg[1], p.bigramCount(probe_bg[0], probe_bg[1]),
+    });
+    try w.print("单次查询耗时（{d} 次平均）：wordFreq {d:.3} µs｜bigramCount {d:.3} µs｜校验 {} \n", .{
+        iters, wf_us, bg_us, sink,
+    });
+}
+
+fn runDump(io: std.Io, arena: std.mem.Allocator, path: []const u8, table: []const u8, w: *std.Io.Writer) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 << 20));
+    const db = try engine.sqlite_ro.Db.open(arena, bytes);
+    const root = (try db.tableRoot(table)) orelse {
+        try usageErr(io, "库里没有这张表");
+        return error.TableNotFound;
+    };
+
+    const rows = try db.tableRows(root);
+    defer engine.sqlite_ro.Db.freeRows(arena, rows);
+
+    for (rows) |r| {
+        for (r.cols, 0..) |c, i| {
+            if (i > 0) try w.writeAll("\t");
+            switch (c) {
+                .null => try w.writeAll("NULL"),
+                .integer => |v| try w.print("{d}", .{v}),
+                .real => |v| try w.print("{d:.6}", .{v}),
+                .text => |s| try w.writeAll(s),
+                .blob => |b| try w.print("<blob {d}>", .{b.len}),
+            }
+        }
+        try w.writeAll("\n");
+    }
+}
+
 fn runPack(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -284,6 +379,63 @@ fn runRecall(
     for (cands[0..n], 0..) |c, i| {
         try w.print("{d:>3}. {s:<12} {s:<20} base={d:.4} score={d:.4}\n", .{
             i + 1, c.text, c.pinyin, c.base_freq, c.score,
+        });
+    }
+}
+
+fn runRank(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    query: []const u8,
+    db_path: ?[]const u8,
+    ctx_words: []const []const u8,
+    w: *std.Io.Writer,
+) !void {
+    const d = try loadDict(io, gpa, path);
+    defer {
+        d.deinit();
+        gpa.destroy(d);
+    }
+
+    var prof: ?*engine.Profile = null;
+    defer if (prof) |p| {
+        p.deinit();
+        gpa.destroy(p);
+    };
+    if (db_path) |db| {
+        prof = try engine.Profile.load(gpa, io, db);
+        try w.print("个人记忆：{s}（{d} 词 / {d} bigram / {d} trigram，加载 {d:.1} ms）\n", .{
+            db, prof.?.stats.words, prof.?.stats.bigrams, prof.?.stats.trigrams, prof.?.stats.load_ms,
+        });
+    }
+
+    var store = engine.Store{ .profile = prof };
+
+    const cands = try d.recall(arena, query);
+    // 上文词必须是 previous 而不是 recent：previous 才喂 bigram/trigram，
+    // recent 是"这一会话里刚打过、给个 +0.8 的惯性"，两者语义不同。
+    const ctx = engine.InputContext{ .previous = ctx_words };
+    engine.rank.rank(cands, ctx, &store, .{});
+
+    try w.print("查询「{s}」命中 {d} 条", .{ query, cands.len });
+    if (ctx_words.len > 0) {
+        try w.writeAll("｜上文：");
+        for (ctx_words, 0..) |cw, i| {
+            if (i > 0) try w.writeAll(" ");
+            try w.print("「{s}」", .{cw});
+        }
+    }
+    try w.writeAll("\n");
+
+    const tail2 = ctx.tail(2);
+    const n = @min(cands.len, 20);
+    for (cands[0..n], 0..) |c, i| {
+        const bg: u64 = if (tail2.len >= 1) store.bigramCount(tail2[tail2.len - 1], c.text) else 0;
+        const tg: u64 = if (tail2.len >= 2) store.trigramCount(tail2[tail2.len - 2], tail2[tail2.len - 1], c.text) else 0;
+        try w.print("{d:>3}. {s:<12} base={d:.4} user={d:.2} bg={d} tg={d} score={d:.4}\n", .{
+            i + 1, c.text, c.base_freq, store.wordFreq(c.text), bg, tg, c.score,
         });
     }
 }

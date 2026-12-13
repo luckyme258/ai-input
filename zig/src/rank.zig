@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const model = @import("model.zig");
+const profile_mod = @import("profile.zig");
 
 pub const Weights = struct {
     base: f64 = 1.0,
@@ -21,29 +22,24 @@ pub const Weights = struct {
     model: f64 = 1.0,
 };
 
-/// 个人记忆存储。M1 用零值桩，M2 换成 SQLite（表结构不变：word_freq / bigram / trigram）。
-/// 保留 store 参数而不是直接算 0，是为了让 M2 换实现时调用点一行不改。
+/// 个人记忆存储。`profile == null` 等价于「还没学习过任何东西」的零值行为，
+/// 所以调用点、测试都不需要关心有没有真库。
 pub const Store = struct {
-    /// 批量读词频：返回各词的累计频次（未记录为 0）。C# 里是 3 次批量查询，别改成逐条。
+    profile: ?*const profile_mod.Profile = null,
+
     pub fn wordFreq(self: *Store, word: []const u8) f64 {
-        _ = self;
-        _ = word;
-        return 0;
+        const p = self.profile orelse return 0;
+        return p.wordFreq(word);
     }
 
     pub fn bigramCount(self: *Store, prev: []const u8, next: []const u8) u64 {
-        _ = self;
-        _ = prev;
-        _ = next;
-        return 0;
+        const p = self.profile orelse return 0;
+        return p.bigramCount(prev, next);
     }
 
     pub fn trigramCount(self: *Store, w1: []const u8, w2: []const u8, next: []const u8) u64 {
-        _ = self;
-        _ = w1;
-        _ = w2;
-        _ = next;
-        return 0;
+        const p = self.profile orelse return 0;
+        return p.trigramCount(w1, w2, next);
     }
 };
 

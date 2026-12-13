@@ -1,2 +1,8 @@
 .zig-cache/
 zig-out/
+
+# 构建期产物：由 testdata 里的源数据生成，不进货
+#   dict.bin          ← aiime pack <词典目录> dict.bin
+#   profile_big.db    ← python testdata/make_db.py big
+dict.bin
+testdata/profile_big.db

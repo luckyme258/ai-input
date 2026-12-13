@@ -322,15 +322,17 @@ WPF 外壳干三件事：候选列表展示、剪贴板粘贴上屏、全局热�
 
 ### 9.1 落地了什么
 
-`zig/` 子目录，5 个源文件 + 1 个 CLI，`zig build test` **12 个单元测试全绿**：
+`zig/` 子目录，7 个源文件 + 1 个 CLI，`zig build test` **17 个单元测试全绿**：
 
 | 文件 | 内容 | 对应 C# |
 |---|---|---|
 | `src/model.zig` | `Candidate` / `Source` / `InputContext.tail(n)` | `Models/Candidate.cs`、`Models/InputContext.cs` |
 | `src/segment.zig` | 477 音节表二分、最长匹配、`joinKey`（`\0` 分隔） | `Composition/PinyinSegmenter.cs` |
-| `src/dict.zig` | TSV 加载、扁平键索引（`pfx`+`key`+`base`+`idx`）、top-300 最差堆召回、热门前缀表（189 个前缀 / 220 KB） | `Dictionary/TrieDictionary.cs` |
-| `src/rank.zig` | 五路权重公式，`Store` 为零值桩（M2 换 SQLite） | `Ranking/CandidateRanker.cs` |
-| `src/main.zig` | CLI：`bench` / `recall` / `keys` / `span` | 无（新写的对拍/测量工具） |
+| `src/dict.zig` | TSV 加载、`dict.bin` 打包/加载、扁平键索引（`pfx`+`key`+`base`+`idx`）、top-300 最差堆召回、热门前缀表（189 个前缀 / 220 KB） | `Dictionary/TrieDictionary.cs` |
+| `src/rank.zig` | 五路权重公式，`Store` 持有 `?*Profile`（缺省即零值行为） | `Ranking/CandidateRanker.cs` |
+| `src/sqlite_ro.zig` | 零依赖只读 SQLite 页解析（B-tree 遍历、溢出页、serial type） | `Store/SqliteProfileStore.cs` 的读路径 |
+| `src/profile.zig` | `profile.db` → 内存哈希快照（词频 / bigram / trigram） | 同上，写入侧**未移植** |
+| `src/main.zig` | CLI：`bench` / `recall` / `keys` / `span` / `pack` / `profile` / `dump` / `rank` | 无（新写的对拍/测量工具） |
 
 产物 `zig-out/bin/aiime.exe`，ReleaseFast 下 **937 KB**（含调试信息；strip 后更小）。
 
@@ -453,7 +455,67 @@ aiime pack <词典目录|tsv> <输出.bin>
 
 物化那 14 ms 里大头是「分配 11 MB 私有内存 + 首次写入触发 page fault」（约 2800 页）。真要干掉它，就得让 `entries` / `full` 直接用 mmap 里的 POD 数组、访问时现算字符串切片——**这是改数据结构，不是改加载器**，会动到召回热路径全部代码。当前 21 ms 相对 100 ms 的人类感知阈值已经很安全，且宿主进程常驻只付一次，所以记为 M3 的可选项，等 TSF 侧真接起来再按需做。
 
-### 9.7 Zig 0.17.1 的 API 变更（踩过的，直接记下来）
+### 9.7 个人记忆：自己写一个只读 SQLite 解析器（M2 第二段，已落地）
+
+**要解决的问题**：`rank` 里那三项（用户词频 / bigram / trigram）在 Zig 侧原本是返回 0 的桩，等于「移植完是个不会学习的输入法」。数据在 `%LOCALAPPDATA%\AiIme\profile.db`（SQLite）。
+
+**决策：不链 SQLite**，既不静态链 sqlite3，也不去 dep 系统的 `winsqlite3.dll`（Win10 起自带，3.34.1，但接口是 WinRT 风格的 COM 导出，且不能保证每台机器都有）。自己按页格式读。
+
+理由只有三条，但每条都成立：
+
+1. **需求极窄**：三张表**全量读进内存**，不做 SQL、不做 WHERE、不做 JOIN、不建索引、不写。SQLite 的 90% 能力在这里是死重量。
+2. **绿色单文件不许多带一个 1 MB 的 DLL**——这正是 M0 定下的分发目标，为了省 20 行解析代码去破坏它不划算。
+3. **只读连接不抢锁**：C# 侧 `journal_mode` 是 delete（不是 WAL），我们在宿主进程里只 `CreateFile` 读一次、立刻关闭，不会与 WPF 壳或另一个宿主进程的写入冲突。
+
+**做法**：不是「实现一个 SQL 查询引擎」，而是**启动时把三张表全量读进内存哈希表**，之后每次查询是哈希 O(1)，完全不碰文件。
+
+- 复合键用 `\0` 拼接：bigram = `prev\0next`，trigram = `w1\0w2\0next`（栈上 256 字节缓冲，超长直接返回 0）。
+- 支撑的页类型只有两种：`0x05`（表内部页）与 `0x0D`（表叶子页）；遇到 `0x02`/`0x0A`（索引页）报 `UnsupportedPageType`——正常库从表根页往下走不会碰到。
+- 溢出页链（`readPayload`）实现了，因为长文本词条可能溢出。
+- **拒绝 WAL**：文件头 `read_version == 2` 时直接报错，而不是猜。因为 WAL 库里最新数据在 `-wal` 文件，只读主库会读到旧快照。当前 C# 不用 WAL，所以这不是功能缺失，是**明确的行为边界**。
+- 只读三张表**不需要** `sqlite_master` 解析：按表名在 `sqlite_master` 里找 `rootpage`，找不到就返回 `null`（全新用户还没学过任何东西，是正常状态而不是错误）。
+
+**踩到的三个坑**
+
+1. **`sqlite3.exe` 写中文会变成 GBK**（`你好` 写成 `C4E3BAC3`），拿它造测试库，UTF-8 字面量比对必然失败，而且报错信息完全看不出是编码问题。改用 `python.exe` + 自带 `sqlite3` 模块造库（Python 字符串必 UTF-8）。`sqlite3.exe` 只保留「只读查询 / hex 检查」用途。
+2. **42,000 行读了 1,681 ms**。原因：`decode` 里每行用 `std.heap.page_allocator` 建一个 `ArrayList`——page_allocator 直通 `VirtualAlloc`，每行好几次系统调用。改成栈上 `[32]u64` serial type 数组 + 每行一次 arena 分配（arena 是 bump 指针），**1,681 ms → 40.5 ms（40 倍）**。
+3. **REAL 列里的整数值是用 INTEGER 类型存的**。SQLite 的 REAL affinity 会在写入时把 `12.0` 降级成 INTEGER serial type 省空间，读取时再按列 affinity 转回 float。于是对拍时 Zig 读原始字节得 `12`、Python 读逻辑列得 `12.000000`——**同一个值，两种表示**。第一版对拍脚本因此报「不一致」，这暴露的不是解析错误而是**比对口径错了**：必须按「数值等价」比，不能按「字符串相等」比。
+
+**实测（ReleaseFast，本机）**
+
+| 指标 | 数值 |
+|---|---|
+| 小库 28 KB（8 词 / 3 bigram / 1 trigram） | 加载 **2.0 ms** |
+| 大库 2.36 MB（2,000 词 / 2 万 bigram / 2 万 trigram） | 加载 **40.5 ms** |
+| 单次 `wordFreq` 查询（10 万次平均） | **0.015 µs** |
+| 单次 `bigramCount` 查询 | **0.054 ~ 0.070 µs** |
+| 对拍 | `word_freq` 2000 行 / `bigram` 20000 行 / `trigram` 20000 行，**逐行逐列一致** |
+
+查询比 SQLite 索引查找更快，且**在好几次击键之间都不用碰磁盘**——这是「全量入内存」这个选择换来的，代价是启动时一次性 40 ms（真实用户库远小于 2.36 MB，实际会更快）。
+
+**端到端验证（这一步才是重点）**
+
+`aiime rank <词典> <拼音> [profile.db] [上文词...]`
+
+```
+$ aiime rank dict.bin shijie              # 纯静态
+  1. 世界   base=1.0000                     score=1.0000
+  2. 时节   base=1.0000                     score=1.0000
+
+$ aiime rank dict.bin shijie profile.db 你好   # 带个人记忆 + 上文
+  1. 世界   base=1.0000 user=1.25 bg=7      score=4.8546
+  2. 时节   base=1.0000 user=0.00 bg=0      score=1.0000
+```
+
+分数可手算复核：`1.0×1.0 + 2.0×1.25 + 1.5×log10(1+7) = 1.0 + 2.5 + 1.354 = 4.854`。**公式与 C# 逐项对齐，不是近似。**
+
+**一个必须记下来的行为事实**（是 C# 的现状，不是移植引入的）
+
+词典 base 归一化后几乎全是 1.0，而用户词频权重是 2.0——所以**一个词只要被打过 12 次，就能拿 24 分，压过任何静态词频**。上面 `wo` 的结果里「我们」以 25 分稳居第一，而「我」只有 1 分。
+
+这不是 bug，是 C# 现有权重配置的直接后果（`WeightUserFrequency = 2.0`，且 `DecayFrequencies(0.95)` 是外部周期性调用、不是读取时衰减）。要改是**调权重/调衰减策略**，属于产品决策，与「用 Zig 还是 C#」无关，所以这里只记录、不擅自动。
+
+### 9.8 Zig 0.17.1 的 API 变更（踩过的，直接记下来）
 
 - `Build` 没有 `b.args` 字段了，`run` step 不能转发参数；要带参直接跑 `zig-out\bin\aiime.exe`。
 - `zig build -Doptimize=ReleaseFast` 报 `invalid option: "optimize"`；现在用 `-Drelease=true`（配合 `standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast })`）。
