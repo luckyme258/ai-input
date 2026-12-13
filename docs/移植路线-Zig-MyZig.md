@@ -763,6 +763,66 @@ Zig 路上这个洞格外明显——排序全在 C 侧，不给上下文就只�
 **还没做的**：真正装进系统。`AiIme.Tsf.RegisterTool.exe register` 要写 HKLM + 注册 TSF profile，
 必须管理员权限，而且会改用户的输入法列表，所以这一步留给人工确认后再执行。
 
+### 9.14 装进系统：注册实录与两个坑
+
+管理员跑 `AiIme.Tsf.RegisterTool.exe register`，成功时写三处：
+
+```
+HKLM\SOFTWARE\Classes\CLSID\{8f3c2a10-…}\InprocServer32
+    (默认)        = …\AiIme.Tsf.comhost.dll
+    ThreadingModel = Both
+HKLM\SOFTWARE\Microsoft\CTF\TIP\{8f3c2a10-…}\LanguageProfile\0x00000804\{9a1c7d42-…}
+    Description = ai-input 拼音      Enable = 1
+TF_CreateCategoryMgr → RegisterCategory(TFCAT_TIP_KEYBOARD)
+```
+
+**坑一：注册工具必须站在"有引擎的目录"里跑**
+
+工具用 `AppContext.BaseDirectory` 找 comhost。第一次我从 RegisterTool 自己的输出目录
+（`…\AiIme.Tsf.RegisterTool\bin\…\win-x64\`）跑，注册是成功了，但 `InprocServer32` 就指向了
+那个目录——而它里面**没有** `aiime.dll` 和 `dict.bin`（`RegisterTool` 只引用 TSF 项目，不复制引擎）。
+结果就是装了个只能走 C# 引擎的壳，或者更糟：comhost 旁边缺 `aiime.dll`，Zig 模式直接加载失败。
+
+正确做法：把 `AiIme.Tsf.RegisterTool.{exe,dll,deps.json,runtimeconfig.json}` 拷进
+`src\AiIme.Tsf\bin\Release\net8.0-windows\win-x64\`（comhost + 引擎 + 词典都在这），在那里注册。
+
+**坑二：宿主进程找不到 .NET（`0x80008083`）**
+
+本机的 .NET 8 是 zip 解压到 `D:\tools\dotnet` 的，没有机器级注册。comhost 被宿主加载时，
+由内嵌的 `nethost` 去找 `hostfxr`，顺序是：
+
+```
+DOTNET_ROOT 环境变量  →  HKLM\SOFTWARE\dotnet\Setup\InstalledVersions\x64\InstallLocation  →  C:\Program Files\dotnet
+```
+
+关键点：**comhost 读的是注册表的 32 位视图**。我在 64 位视图下写 `InstallLocation`，
+`COREHOST_TRACE=1` 显示它压根没认，回落到 `C:\Program Files\dotnet`（不存在）→ `0x80008083`
+（hostfxr 找不到/加载不了）。补写 `HKLM\SOFTWARE\WOW6432Node\dotnet\Setup\InstalledVersions\x64\InstallLocation`
+之后，清空 `DOTNET_ROOT` 也能起来了。
+
+**验证手段（可复现，不依赖 GUI）**
+
+用 Windows PowerShell 5.1（跑在 .NET Framework 上，跟我们的托管代码毫无关系）去
+`CoCreateInstance` 这个 CLSID：
+
+```powershell
+$t = [type]::GetTypeFromCLSID('{8f3c2a10-7d44-4c9b-9e2a-1b6d5a7c8f90}')
+[Activator]::CreateInstance($t)   # 拿到 System.__ComObject 即全链路通
+```
+
+成功说明 `comhost → hostfxr → CoreCLR → 我们的类工厂`在"任意宿主"里都能走通。
+失败就开 `COREHOST_TRACE=1` + `COREHOST_TRACEFILE=<路径>`，trace 会直说它去了哪个根路径找。
+
+**对路线的意义**
+
+这条证实了一件必须写进结论的事：**TSF + comhost 的形态，要求目标机器装 .NET 8 桌面运行时**
+（或等价的注册项）。也就是说"能分发给别人"这个核心目标，在 M5 之前只能是
+"带 .NET 8 运行时依赖的分发"。
+
+这正是 Zig 这条路最终要吃掉的东西：M5 把壳也搬走之后，分发物里不再有 `AiIme.Tsf.dll` /
+`comhost.dll` / `.deps.json` / `.runtimeconfig.json`，只剩一个 `aiime.dll` 和宿主侧的少量粘合代码。
+到那时"装个输入法"才真的等于"解压 + 注册"。
+
 ## 附：一图流
 ```
 宿主进程（Chrome / Word …）
