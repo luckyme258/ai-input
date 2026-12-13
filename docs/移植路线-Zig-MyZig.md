@@ -318,7 +318,7 @@ WPF 外壳干三件事：候选列表展示、剪贴板粘贴上屏、全局热�
 
 ---
 
-## 9. M1 实现记录与实测（Zig 0.17.1，两轮已完成）
+## 9. M1 实现记录与实测（Zig 0.17.1，两轮 + dict.bin）
 
 ### 9.1 落地了什么
 
@@ -401,7 +401,7 @@ WPF 外壳干三件事：候选列表展示、剪贴板粘贴上屏、全局热�
 | `nihao` / `shijie` / `ceshi` | 0.9 / 10 / 1.6 µs | 1.0 / 10 / 1.9 µs | 直接扫区间 |
 | 12 条查询合计平均 | 120 µs | **21 µs** | — |
 
-加载从 132 ms 涨到 146 ms（多出建 189 个前缀的成本，可接受；M2 落盘后这段整体消失）。
+加载从 132 ms 涨到 146 ms（多出建 189 个前缀的成本，可接受；这段已经在 9.6 的 dict.bin 里整体消失）。
 
 **还剩的两个已知弱点（都不是算法问题，是数据问题）**
 
@@ -409,7 +409,51 @@ WPF 外壳干三件事：候选列表展示、剪贴板粘贴上屏、全局热�
 2. `zh` 这类"首字母两步输入"仍走兜底扫描（107 µs）。可感知性为零（人类击键间隔 ~100 ms 量级），暂不为它建首字母热表，避免把表撑大一倍。
 
 
-### 9.6 Zig 0.17.1 的 API 变更（踩过的，直接记下来）
+### 9.6 预编译词典 dict.bin（M2 第一段，已落地）
+
+**要解决的问题**：每次进程启动都要「解析 TSV → 建索引 → 排序键区 → 建热表」，216 ms。输入法一旦装进 Chrome/Word 这些宿主进程，每个进程都要付一次；绿色分发版更是每开一次付一次。
+
+**做法**：把这四步搬到构建期，产出一个自描述的二进制文件，运行时只做「读文件 + 把 (off,len) 改写成切片」。
+
+```
+aiime pack <词典目录|tsv> <输出.bin>
+```
+
+文件布局（小端，每段 8 字节对齐）：
+
+| 段 | 内容 | 大小 |
+|---|---|---|
+| header | magic `AIZB` + 版本 + 段偏移 + 各段条数 + 总长 | 96 B |
+| entries | `{w_off, w_len, py_len, ini_len, base:f64}`，word/pinyin/initials 在 pool 里紧邻 | 2.9 MB |
+| full | 全拼键 `{key_off, key_len, idx}` | 1.1 MB |
+| initials | 首字母键，同上 | 1.1 MB |
+| syllables | 477 个音节 `{off, len}` | 3.8 KB |
+| hot | 189 个热门前缀 `{key[6], len, start, count}` | 3 KB |
+| hot_idx | 56,395 个 `u32`（bit31 = exact 标志） | 225 KB |
+| pool | 全部字符串（word/pinyin/initials/key） | 1.5 MB |
+| **合计** | | **6.76 MB** |
+
+**几个设计取舍**
+
+- **`pfx` 不落盘**：BinKey 存 `(key_off, key_len, idx)` 12 字节，`pfx` 加载时用 `packPfx` 重算。省 2.1 MB 文件体积，代价约 1 ms 计算。
+- **字符串全部指回文件缓冲**：`readFileAlloc` 一次读进 arena，所有 `Entry.word` / `KeyItem.key` 都是这块缓冲的切片，**不做字符串拷贝**。
+- **加载路径自动识别**：`Dict.open` 读前 4 字节认 magic，所以 `.bin` / `.tsv` / 目录三种入参可以混用，不依赖扩展名。
+- **打包即自检**：`pack` 写完立刻回读，用 12 条默认查询逐位比对候选文本，不一致直接返回错误。
+
+**实测（ReleaseFast，同机同词典）**
+
+| 方案 | 读盘 | 解析 | 建索引 | 排序 | 建热表 | 物化 | 合计 |
+|---|---|---|---|---|---|---|---|
+| TSV 目录 | 2 ms | 15.5 ms | 84 ms | 116 ms | 含在建索引 | — | **216 ms** |
+| dict.bin | 6.7 ms | — | — | — | — | 14.2 ms | **21 ms** |
+
+约 **10 倍**。`zig build test` 13 个用例（新增「dict.bin 打包回读与 TSV 逐位一致」，逐位比对 text/pinyin/exact/base 四项）。
+
+**还能再快，但先不做**
+
+物化那 14 ms 里大头是「分配 11 MB 私有内存 + 首次写入触发 page fault」（约 2800 页）。真要干掉它，就得让 `entries` / `full` 直接用 mmap 里的 POD 数组、访问时现算字符串切片——**这是改数据结构，不是改加载器**，会动到召回热路径全部代码。当前 21 ms 相对 100 ms 的人类感知阈值已经很安全，且宿主进程常驻只付一次，所以记为 M3 的可选项，等 TSF 侧真接起来再按需做。
+
+### 9.7 Zig 0.17.1 的 API 变更（踩过的，直接记下来）
 
 - `Build` 没有 `b.args` 字段了，`run` step 不能转发参数；要带参直接跑 `zig-out\bin\aiime.exe`。
 - `zig build -Doptimize=ReleaseFast` 报 `invalid option: "optimize"`；现在用 `-Drelease=true`（配合 `standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseFast })`）。
@@ -419,6 +463,9 @@ WPF 外壳干三件事：候选列表展示、剪贴板粘贴上屏、全局热�
 - `Dir.writeFile(io, .{ .sub_path, .data })`、`Dir.realPath(io, buf)` 都多了一个 `io` 参数；`realPath` 返回长度而非切片。
 - 返回 `alloc` 分配的切片时，别把 `ArrayList` 的 `items.len` 缩小后返回——调用方 `free` 会因"长度与分配不符"panic；用 `alloc.dupe` 给一段定长拷贝。
 - `std.sort.lowerBound(T, items, ctx, cmpFn)` 的 `cmpFn` 签名是 `fn (@TypeOf(ctx), T) std.math.Order`（比较 key 与 item，不是 item 与 item）。
+- `std.mem.bytesAsSlice(T, []u8)` 返回的是 `[]align(1) T`，不能直接当 `[]T` 用（`dupe` 会报 alignment 1 不能转 4）；在确认段偏移已 8 对齐的前提下用 `@alignCast`。
+- `File` 有 `readPositionalAll(io, buf, offset)`，没有 `readStreamingAll`（只有 `writeStreamingAll`）；只想读文件头几个字节就用它，别为 4 字节把整个文件读进来。
+- `File.createMemoryMap(io, .{ .len })` 在 0.17 可用（`MemoryMap.memory` 是 `[]align(page_size_min) u8`，用完要 `destroy(io)`），但本轮没用它——见 9.6 末尾的理由。
 
 ---
 

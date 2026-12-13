@@ -9,6 +9,9 @@ pub const Candidate = model.Candidate;
 pub const InputContext = model.InputContext;
 pub const Dict = dict.Dict;
 pub const Store = rank.Store;
+/// 预编译词典：`packDict` 把已加载的词典写成 dict.bin，`open` 自动识别 bin / TSV / 目录。
+pub const packDict = dict.packDict;
+pub const openDict = dict.open;
 
 test {
     _ = @import("model.zig");

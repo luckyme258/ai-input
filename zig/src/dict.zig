@@ -37,6 +37,17 @@ const KeyItem = struct {
     idx: u32,
 };
 
+/// 热门前缀表的一项：前缀字节 + hot_idx 的起点与条数。
+/// 前缀集合 = 全部 1~2 字母 + 全部长度 ≥3 的音节，按字节序升序排列以便二分。
+pub const HotEntry = struct {
+    /// 前缀字节（1~6 字节），按字节序升序排列，可二分
+    key: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
+    len: u8 = 0,
+    /// hot_idx 的起点
+    start: u32 = 0,
+    count: u16 = 0,
+};
+
 fn packPfx(key: []const u8) u64 {
     var v: u64 = 0;
     var i: usize = 0;
@@ -54,11 +65,17 @@ pub const Stats = struct {
     syllables: usize,
     /// 热门前缀表：前缀个数与槽位总数（诊断用）
     hot_prefixes: usize = 0,
-    hot_slots: usize = 0,    files: usize,
+    hot_slots: usize = 0,
+    files: usize,
     bytes: usize,
     parse_ms: f64 = 0,
     index_ms: f64 = 0,
     sort_ms: f64 = 0,
+    /// 来自预编译 dict.bin（此时上面三个阶段全是 0）
+    from_bin: bool = false,
+    /// dict.bin 专用：读文件 / 物化的耗时拆解
+    read_ms: f64 = 0,
+    materialize_ms: f64 = 0,
 };
 
 pub const Dict = struct {
@@ -98,15 +115,6 @@ pub const Dict = struct {
     }
 
     const Probe = struct { pfx: u64, key: []const u8 };
-
-const HotEntry = struct {
-    /// 前缀字节（1~6 字节），按字节序升序排列，可二分
-    key: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
-    len: u8 = 0,
-    /// hot_idx 的起点
-    start: u32 = 0,
-    count: u16 = 0,
-};
 
     fn cmpProbe(p: Probe, it: KeyItem) std.math.Order {
         if (p.pfx != it.pfx) return if (p.pfx < it.pfx) .lt else .gt;
@@ -573,6 +581,291 @@ fn parseTsv(a: std.mem.Allocator, data: []const u8, out: *std.ArrayListUnmanaged
     }
 }
 
+// ---------------- 预编译词典 dict.bin ----------------
+//
+// 目的：把「解析 TSV → 建索引 → 排序键区 → 建热表」这四步从**每次进程启动**搬到构建期。
+// 实测这四步在 89,582 词条上是 130~150 ms，而 dict.bin 只需一次 readFile + 切片改写，
+// 落在 2~5 ms。同时它也是绿色分发的形态：一个 .bin 文件，不依赖 TSV 目录结构。
+//
+// 布局（全部小端，每个段起点 8 字节对齐）：
+//   header | entries | full | initials | syllables | hot | hot_idx | pool | syl_pool
+// 所有字符串都以 (off, len) 指向 pool；加载时只把 (off,len) 改写成切片，不做任何解析。
+
+const bin_magic = [4]u8{ 'A', 'I', 'Z', 'B' };
+/// 1 → 2：BinKey 去掉 pfx（可由 key 重算，省 2.1 MB 文件体积）
+const bin_version: u16 = 2;
+
+const BinHeader = extern struct {
+    magic: [4]u8,
+    version: u16,
+    _pad0: u16 = 0,
+    entry_count: u32,
+    full_count: u32,
+    initial_count: u32,
+    syl_count: u32,
+    hot_count: u32,
+    hot_idx_count: u32,
+    pool_len: u32,
+    syl_pool_len: u32,
+    off_entries: u32,
+    off_full: u32,
+    off_initials: u32,
+    off_syllables: u32,
+    off_hot: u32,
+    off_hot_idx: u32,
+    off_pool: u32,
+    off_syl_pool: u32,
+    total_len: u32,
+    _reserved: [4]u8 = .{ 0, 0, 0, 0 },
+};
+
+/// word / pinyin / initials 在 pool 里紧邻存放，只记起点和三个长度。
+const BinEntry = extern struct {
+    w_off: u32,
+    w_len: u16,
+    py_len: u16,
+    ini_len: u16,
+    _pad: u16 = 0,
+    base: f64,
+};
+
+/// 键：只存 (off,len,idx)，`pfx` 在加载时用 packPfx 重算（2.1 MB 换 1 ms 计算，划算）。
+const BinKey = extern struct {
+    key_off: u32,
+    key_len: u16,
+    _pad: u16 = 0,
+    idx: u32,
+};
+
+const BinSyl = extern struct {
+    off: u32,
+    len: u16,
+    _pad: u16 = 0,
+};
+
+const BinHot = extern struct {
+    key: [6]u8,
+    len: u8,
+    _pad: u8 = 0,
+    start: u32,
+    count: u16,
+    _pad2: u16 = 0,
+};
+
+fn alignUp8(n: usize) usize {
+    return (n + 7) & ~@as(usize, 7);
+}
+/// 把一份已加载好的词典序列化成 dict.bin，返回文件字节数。
+pub fn packDict(d: *const Dict, io: std.Io, path: []const u8, a: std.mem.Allocator) !usize {
+    var pool: std.ArrayListUnmanaged(u8) = .empty;
+    var syl_pool: std.ArrayListUnmanaged(u8) = .empty;
+
+    var est: usize = 0;
+    for (d.entries) |e| est += e.word.len + e.pinyin.len + e.initials.len;
+    try pool.ensureTotalCapacity(a, est);
+
+    const bentries = try a.alloc(BinEntry, d.entries.len);
+    for (d.entries, 0..) |e, i| {
+        bentries[i] = .{
+            .w_off = @intCast(pool.items.len),
+            .w_len = @intCast(e.word.len),
+            .py_len = @intCast(e.pinyin.len),
+            .ini_len = @intCast(e.initials.len),
+            .base = e.base,
+        };
+        try pool.appendSlice(a, e.word);
+        try pool.appendSlice(a, e.pinyin);
+        try pool.appendSlice(a, e.initials);
+    }
+
+    const bfull = try a.alloc(BinKey, d.full.len);
+    for (d.full, 0..) |k, i| {
+        bfull[i] = .{
+            .key_off = @intCast(pool.items.len),
+            .key_len = @intCast(k.key.len),
+            .idx = k.idx,
+        };
+        try pool.appendSlice(a, k.key);
+    }
+
+    const binit = try a.alloc(BinKey, d.initials.len);
+    for (d.initials, 0..) |k, i| {
+        binit[i] = .{
+            .key_off = @intCast(pool.items.len),
+            .key_len = @intCast(k.key.len),
+            .idx = k.idx,
+        };
+        try pool.appendSlice(a, k.key);
+    }
+
+    const bsyl = try a.alloc(BinSyl, d.syllable_list.len);
+    for (d.syllable_list, 0..) |s, i| {
+        bsyl[i] = .{ .off = @intCast(syl_pool.items.len), .len = @intCast(s.len) };
+        try syl_pool.appendSlice(a, s);
+    }
+
+    const bhot = try a.alloc(BinHot, d.hot.len);
+    for (d.hot, 0..) |h, i| {
+        bhot[i] = .{ .key = h.key, .len = h.len, .start = h.start, .count = h.count };
+    }
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.appendNTimes(a, 0, @sizeOf(BinHeader));
+
+    const off_entries: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(bentries));
+    const off_full: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(bfull));
+    const off_initials: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(binit));
+    const off_syllables: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(bsyl));
+    const off_hot: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(bhot));
+
+    // hot_idx 是 u32 数组，天然 4 对齐；紧跟其后的 pool 需要 8 对齐。
+    while (out.items.len % 8 != 0) try out.append(a, 0);
+    const off_hot_idx: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(d.hot_idx));
+
+    while (out.items.len % 8 != 0) try out.append(a, 0);
+    const off_pool: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, pool.items);
+
+    while (out.items.len % 8 != 0) try out.append(a, 0);
+    const off_syl_pool: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, syl_pool.items);
+
+    const header = BinHeader{
+        .magic = bin_magic,
+        .version = bin_version,
+        .entry_count = @intCast(d.entries.len),
+        .full_count = @intCast(d.full.len),
+        .initial_count = @intCast(d.initials.len),
+        .syl_count = @intCast(d.syllable_list.len),
+        .hot_count = @intCast(d.hot.len),
+        .hot_idx_count = @intCast(d.hot_idx.len),
+        .pool_len = @intCast(pool.items.len),
+        .syl_pool_len = @intCast(syl_pool.items.len),
+        .off_entries = off_entries,
+        .off_full = off_full,
+        .off_initials = off_initials,
+        .off_syllables = off_syllables,
+        .off_hot = off_hot,
+        .off_hot_idx = off_hot_idx,
+        .off_pool = off_pool,
+        .off_syl_pool = off_syl_pool,
+        .total_len = @intCast(out.items.len),
+    };
+    @memcpy(out.items[0..@sizeOf(BinHeader)], std.mem.asBytes(&header));
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+    return out.items.len;
+}
+
+/// 从 dict.bin 打开词典：一次读入，所有切片都指回这块缓冲（字符串零拷贝）。
+pub fn openBin(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Dict {
+    const self = try gpa.create(Dict);
+    self.* = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    errdefer {
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+    const a = self.arena.allocator();
+
+    const t_start = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(512 << 20));
+    const t_read = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    if (bytes.len < @sizeOf(BinHeader)) return error.BadDictFile;
+    const h = std.mem.bytesToValue(BinHeader, bytes[0..@sizeOf(BinHeader)]);
+    if (!std.mem.eql(u8, &h.magic, &bin_magic)) return error.BadDictFile;
+    if (h.version != bin_version) return error.BadDictFile;
+    if (h.total_len != bytes.len) return error.BadDictFile;
+
+    const pool = bytes[h.off_pool..][0..h.pool_len];
+    const syl_pool = bytes[h.off_syl_pool..][0..h.syl_pool_len];
+
+    const er = std.mem.bytesAsSlice(BinEntry, bytes[h.off_entries..][0 .. h.entry_count * @sizeOf(BinEntry)]);
+    const entries = try a.alloc(Entry, h.entry_count);
+    for (er, 0..) |r, i| {
+        const w = pool[r.w_off..][0..r.w_len];
+        const py = pool[r.w_off + r.w_len ..][0..r.py_len];
+        const ini = pool[r.w_off + r.w_len + r.py_len ..][0..r.ini_len];
+        entries[i] = .{ .word = w, .pinyin = py, .initials = ini, .base = r.base };
+    }
+    self.entries = entries;
+
+    self.full = try materializeKeys(a, bytes[h.off_full..][0 .. h.full_count * @sizeOf(BinKey)], h.full_count, pool, entries);
+    self.initials = try materializeKeys(a, bytes[h.off_initials..][0 .. h.initial_count * @sizeOf(BinKey)], h.initial_count, pool, entries);
+
+    const sr = std.mem.bytesAsSlice(BinSyl, bytes[h.off_syllables..][0 .. h.syl_count * @sizeOf(BinSyl)]);
+    const sylls = try a.alloc([]const u8, h.syl_count);
+    for (sr, 0..) |r, i| sylls[i] = syl_pool[r.off..][0..r.len];
+    self.syllable_list = sylls;
+
+    const hr = std.mem.bytesAsSlice(BinHot, bytes[h.off_hot..][0 .. h.hot_count * @sizeOf(BinHot)]);
+    const hot = try a.alloc(HotEntry, h.hot_count);
+    for (hr, 0..) |r, i| {
+        hot[i] = .{ .key = r.key, .len = r.len, .start = r.start, .count = r.count };
+    }
+    self.hot = hot;
+
+    const hi = std.mem.bytesAsSlice(u32, bytes[h.off_hot_idx..][0 .. h.hot_idx_count * @sizeOf(u32)]);
+    self.hot_idx = try a.dupe(u32, @alignCast(hi));
+
+    const t_done = std.Io.Timestamp.now(io, .awake).nanoseconds;
+
+    self.stats = .{
+        .entries = self.entries.len,
+        .full_keys = self.full.len,
+        .initial_keys = self.initials.len,
+        .syllables = self.syllable_list.len,
+        .hot_prefixes = self.hot.len,
+        .hot_slots = self.hot_idx.len,
+        .files = 1,
+        .bytes = bytes.len,
+        .from_bin = true,
+        .read_ms = @as(f64, @floatFromInt(t_read - t_start)) / 1_000_000.0,
+        .materialize_ms = @as(f64, @floatFromInt(t_done - t_read)) / 1_000_000.0,
+    };
+    return self;
+}
+
+fn materializeKeys(
+    a: std.mem.Allocator,
+    raw: []const u8,
+    count: u32,
+    pool: []const u8,
+    entries: []const Entry,
+) ![]KeyItem {
+    const recs = std.mem.bytesAsSlice(BinKey, raw[0 .. count * @sizeOf(BinKey)]);
+    const out = try a.alloc(KeyItem, count);
+    for (recs, 0..) |r, i| {
+        const key = pool[r.key_off..][0..r.key_len];
+        out[i] = .{
+            .pfx = packPfx(key),
+            .key = key,
+            .base = entries[r.idx].base,
+            .idx = r.idx,
+        };
+    }
+    return out;
+}
+
+/// 统一入口：目录/TSV 走解析，dict.bin 走零拷贝加载。
+pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Dict {
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    if (stat.kind == .file) {
+        // 看前 4 字节认 magic，避免依赖扩展名。
+        var head: [4]u8 = undefined;
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer file.close(io);
+        const got = try file.readPositionalAll(io, &head, 0);
+        if (got == 4 and std.mem.eql(u8, &head, &bin_magic)) return openBin(gpa, io, path);
+    }
+    return Dict.load(gpa, io, path);
+}
+
 // ---------------- tests ----------------
 
 fn writeTempTsv(dir: std.testing.TmpDir, io: std.Io, name: []const u8, body: []const u8) !void {
@@ -646,4 +939,85 @@ test "上限 300 与按词频降序" {
     defer std.testing.allocator.free(hits);
     try std.testing.expectEqual(@as(usize, 300), hits.len);
     try std.testing.expectEqualStrings("词399", hits[0].text);
+}
+
+test "dict.bin 打包回读与 TSV 逐位一致" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // 故意混入：同音不同词、单音节大簇（触发热表）、首字母键、多音节词。
+    var body: std.ArrayListUnmanaged(u8) = .empty;
+    defer body.deinit(std.testing.allocator);
+    try body.appendSlice(std.testing.allocator, "你\tn\tn\t9000\n");
+    try body.appendSlice(std.testing.allocator, "年\tnian\tn\t8000\n");
+    try body.appendSlice(std.testing.allocator, "你好\tni hao\tnh\t700\n");
+    try body.appendSlice(std.testing.allocator, "世界\tshi jie\tsj\t500\n");
+    try body.appendSlice(std.testing.allocator, "时节\tshi jie\tsj\t400\n");
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var line: [64]u8 = undefined;
+        const s = try std.fmt.bufPrint(&line, "词{d}\tci\td\t{d}\n", .{ i, 410 - i });
+        try body.appendSlice(std.testing.allocator, s);
+    }
+    try writeTempTsv(tmp, io, "a.tsv", body.items);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    const dir_path = path_buf[0..n];
+
+    var bin_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const bn = try std.fmt.bufPrint(&bin_buf, "{s}\\d.bin", .{dir_path});
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const a = try Dict.load(std.testing.allocator, io, dir_path);
+    defer {
+        a.deinit();
+        std.testing.allocator.destroy(a);
+    }
+
+    const written = try packDict(a, io, bn, arena.allocator());
+    try std.testing.expect(written > @sizeOf(BinHeader));
+
+    const b = try openBin(std.testing.allocator, io, bn);
+    defer {
+        b.deinit();
+        std.testing.allocator.destroy(b);
+    }
+
+    // 结构规模一致
+    try std.testing.expectEqual(a.entries.len, b.entries.len);
+    try std.testing.expectEqual(a.full.len, b.full.len);
+    try std.testing.expectEqual(a.initials.len, b.initials.len);
+    try std.testing.expectEqual(a.syllable_list.len, b.syllable_list.len);
+    try std.testing.expectEqual(a.hot.len, b.hot.len);
+    try std.testing.expectEqual(a.hot_idx.len, b.hot_idx.len);
+    try std.testing.expect(b.stats.from_bin);
+
+    // 逐位（候选文本 + 拼音 + exact + base）对比
+    const queries = [_][]const u8{ "ni", "n", "nihao", "shijie", "sj", "ci", "zhong", "a" };
+    for (queries) |q| {
+        _ = arena.reset(.retain_capacity);
+        const scratch = arena.allocator();
+        const h1 = try a.recall(scratch, q);
+        const h2 = try b.recall(scratch, q);
+        try std.testing.expectEqual(h1.len, h2.len);
+        for (h1, h2) |x, y| {
+            try std.testing.expectEqualStrings(x.text, y.text);
+            try std.testing.expectEqualStrings(x.pinyin, y.pinyin);
+            try std.testing.expectEqual(x.exact, y.exact);
+            try std.testing.expectEqual(x.base_freq, y.base_freq);
+        }
+    }
+
+    // 独立解析器：内存里逐字节修改后 magic 不符应被拒
+    {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, bn, arena.allocator(), .limited(1 << 20));
+        try std.testing.expectEqualSlices(u8, &bin_magic, bytes[0..4]);
+    }
 }

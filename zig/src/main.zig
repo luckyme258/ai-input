@@ -27,11 +27,13 @@ fn us(ns: i96) f64 {
 }
 
 const usage =
-    \\aiime — ai-input Zig 引擎（M1）
+    \\aiime — ai-input Zig 引擎（M1/M2）
     \\
-    \\  aiime bench  <词典目录|tsv> [迭代次数]   加载耗时 + 召回/排序耗时
-    \\  aiime recall <词典目录|tsv> <拼音>        列出候选
-    \\  aiime span   <词典目录|tsv> <拼音>        单次召回的耗时拆解
+    \\  aiime bench  <词典目录|tsv|bin> [迭代次数]   加载耗时 + 召回/排序耗时
+    \\  aiime recall <词典目录|tsv|bin> <拼音>        列出候选
+    \\  aiime span   <词典目录|tsv|bin> <拼音>        单次召回的耗时拆解
+    \\  aiime keys   <词典目录|tsv|bin>               逐字击键回放
+    \\  aiime pack   <词典目录|tsv> <输出.bin>        预编译词典（绿色分发形态）
     \\
 ;
 
@@ -66,6 +68,9 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "keys")) {
         if (argv.len < 3) return usageErr(io, "keys 需要词典路径");
         try runKeys(io, gpa, arena, argv[2], w);
+    } else if (std.mem.eql(u8, cmd, "pack")) {
+        if (argv.len < 4) return usageErr(io, "pack 需要源词典路径与输出 .bin 路径");
+        try runPack(io, gpa, arena, argv[2], argv[3], w);
     } else {
         try w.writeAll(usage);
     }
@@ -81,12 +86,12 @@ fn usageErr(io: std.Io, msg: []const u8) !void {
 
 fn loadDict(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !*engine.Dict {
     const t0 = nowNs(io);
-    const d = try engine.Dict.load(gpa, io, path);
+    const d = try engine.openDict(gpa, io, path);
     const t1 = nowNs(io);
-    std.log.info("词典加载完成：{d} 词条 / {d} 音节 / {d} 文件 / {d:.2} MB / {d:.2} ms", .{
+    std.log.info("词典加载完成：{d} 词条 / {d} 音节 / 源{s} / {d:.2} MB / {d:.2} ms", .{
         d.stats.entries,
         d.stats.syllables,
-        d.stats.files,
+        if (d.stats.from_bin) "dict.bin" else "TSV",
         @as(f64, @floatFromInt(d.stats.bytes)) / (1024.0 * 1024.0),
         ms(t1 - t0),
     });
@@ -108,18 +113,32 @@ fn runBench(
         gpa.destroy(d);
     }
 
-    try w.print("词条 {d}｜全拼键 {d}｜首字母键 {d}｜音节 {d}｜热门前缀 {d}({d} 槽)｜源 {d:.2} MB｜解析 {d:.1} ms｜建索引 {d:.1} ms｜排序 {d:.1} ms\n", .{
-        d.stats.entries,
-        d.stats.full_keys,
-        d.stats.initial_keys,
-        d.stats.syllables,
-        d.stats.hot_prefixes,
-        d.stats.hot_slots,
-        @as(f64, @floatFromInt(d.stats.bytes)) / (1024.0 * 1024.0),
-        d.stats.parse_ms,
-        d.stats.index_ms,
-        d.stats.sort_ms,
-    });
+    if (d.stats.from_bin) {
+        try w.print("词条 {d}｜全拼键 {d}｜首字母键 {d}｜音节 {d}｜热门前缀 {d}({d} 槽)｜源 {d:.2} MB｜读盘 {d:.2} ms｜物化 {d:.2} ms\n", .{
+            d.stats.entries,
+            d.stats.full_keys,
+            d.stats.initial_keys,
+            d.stats.syllables,
+            d.stats.hot_prefixes,
+            d.stats.hot_slots,
+            @as(f64, @floatFromInt(d.stats.bytes)) / (1024.0 * 1024.0),
+            d.stats.read_ms,
+            d.stats.materialize_ms,
+        });
+    } else {
+        try w.print("词条 {d}｜全拼键 {d}｜首字母键 {d}｜音节 {d}｜热门前缀 {d}({d} 槽)｜源 {d:.2} MB｜解析 {d:.1} ms｜建索引 {d:.1} ms｜排序 {d:.1} ms\n", .{
+            d.stats.entries,
+            d.stats.full_keys,
+            d.stats.initial_keys,
+            d.stats.syllables,
+            d.stats.hot_prefixes,
+            d.stats.hot_slots,
+            @as(f64, @floatFromInt(d.stats.bytes)) / (1024.0 * 1024.0),
+            d.stats.parse_ms,
+            d.stats.index_ms,
+            d.stats.sort_ms,
+        });
+    }
 
     var store = engine.Store{};
     try w.writeAll("\n查询         命中  区间   平均µs    最差µs   首项\n");
@@ -173,6 +192,73 @@ fn runBench(
         us(@divTrunc(total_ns, @as(i96, @intCast(total_calls)))),
         us(worst_all),
     });
+}
+
+fn runPack(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    src: []const u8,
+    dst: []const u8,
+    w: *std.Io.Writer,
+) !void {
+    const d = try loadDict(io, gpa, src);
+    defer {
+        d.deinit();
+        gpa.destroy(d);
+    }
+
+    const t0 = nowNs(io);
+    const n = try engine.packDict(d, io, dst, arena);
+    const t1 = nowNs(io);
+
+    try w.print("已写入 {s}：{d:.2} MB｜{d} 词条 / {d} 全拼键 / {d} 首字母键 / {d} 热门前缀（{d} 槽）｜写盘 {d:.1} ms\n", .{
+        dst,
+        @as(f64, @floatFromInt(n)) / (1024.0 * 1024.0),
+        d.stats.entries,
+        d.stats.full_keys,
+        d.stats.initial_keys,
+        d.stats.hot_prefixes,
+        d.stats.hot_slots,
+        ms(t1 - t0),
+    });
+
+    // 立刻回读验证：同一份 bin 打开后跑一遍默认查询，确认候选与源一致。
+    const t2 = nowNs(io);
+    const back = try engine.openDict(gpa, io, dst);
+    defer {
+        back.deinit();
+        gpa.destroy(back);
+    }
+    const t3 = nowNs(io);
+
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+
+    var mismatched: usize = 0;
+    for (default_queries) |q| {
+        _ = scratch.reset(.retain_capacity);
+        const a1 = try d.recall(scratch.allocator(), q);
+        const a2 = try back.recall(scratch.allocator(), q);
+        if (a1.len != a2.len) {
+            mismatched += 1;
+            continue;
+        }
+        for (a1, a2) |x, y| {
+            if (!std.mem.eql(u8, x.text, y.text)) {
+                mismatched += 1;
+                break;
+            }
+        }
+    }
+
+    try w.print("回读校验：{d} 次加载 {d:.2} ms｜{d} 条默认查询逐位一致 {s}\n", .{
+        @as(usize, 1),
+        ms(t3 - t2),
+        default_queries.len,
+        if (mismatched == 0) "✅" else "❌",
+    });
+    if (mismatched != 0) return error.PackVerifyFailed;
 }
 
 fn runRecall(
