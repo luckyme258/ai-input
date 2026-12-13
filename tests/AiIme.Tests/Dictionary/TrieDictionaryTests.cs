@@ -1,4 +1,5 @@
 using AiIme.Core.Dictionary;
+using AiIme.Core.Models;
 
 namespace AiIme.Tests.Dictionary;
 
@@ -112,6 +113,39 @@ public class TrieDictionaryTests : IDisposable
         Assert.Contains(dict.Recall("xie xie"), c => c.Text == "谢谢");
 
         Directory.Delete(dir, recursive: true);
+    }
+
+    [Fact]
+    public void Load_DuplicateWordAcrossFiles_KeepsHigherFrequency()
+    {
+        // 两个词库重叠时（MIT 1650 / HSK 8383）必须取高频那条，
+        // 否则结果会依赖文件读取顺序，也没法和 Zig 引擎对上。
+        var dir = Path.Combine(Path.GetTempPath(), $"aiime-dictdup-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        File.WriteAllLines(Path.Combine(dir, "a.tsv"), new[] { "世界杯\tshi jie bei\tsjb\t1650" });
+        File.WriteAllLines(Path.Combine(dir, "b.tsv"), new[] { "世界杯\tshi jie bei\tsjb\t8383" });
+
+        var dict = new TrieDictionary(dir);
+        var hit = dict.Recall("shijiebei").Single(c => c.Text == "世界杯");
+
+        Assert.Equal(0.8383, hit.BaseFrequency, 4);
+
+        Directory.Delete(dir, recursive: true);
+    }
+
+    [Fact]
+    public void Recall_EqualFrequency_ShorterWordFirst()
+    {
+        var dict = new TrieDictionary(_file);
+
+        // 世界 / 时间 词频不同；这里查 "shi"，两者都 base 命中前缀，
+        // 顺序应严格按 精确匹配 → 词频 → 词长短 排，不依赖 Trie 子树的遍历顺序。
+        var results = dict.Recall("shi");
+        for (int i = 1; i < results.Count; i++)
+        {
+            Assert.True(Candidate.CompareKey(results[i - 1], results[i]) <= 0,
+                $"第 {i} 条排序不符合四级全序：{results[i - 1].Text} / {results[i].Text}");
+        }
     }
 
     public void Dispose()

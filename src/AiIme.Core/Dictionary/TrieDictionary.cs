@@ -18,6 +18,16 @@ public sealed class TrieDictionary : IPinyinDictionary
         public List<Candidate> Words { get; } = new();
     }
 
+    /// <summary>TSV 的一行，去重在建树之前完成。</summary>
+    private sealed class Row
+    {
+        public required string Word { get; init; }
+        public required string Pinyin { get; init; }
+        public required string Initials { get; init; }
+        public double Base { get; set; }
+        public int Index { get; set; }
+    }
+
     private readonly string _dataPath;
     private readonly Node _fullRoot = new();
     private readonly Node _initialRoot = new();
@@ -47,10 +57,31 @@ public sealed class TrieDictionary : IPinyinDictionary
         _initialRoot.Words.Clear();
         _syllables.Clear();
 
-        var files = ResolveFiles();
-        foreach (var file in files)
+        var rows = new List<Row>();
+        foreach (var file in ResolveFiles())
         {
-            LoadFile(file);
+            ParseFile(file, rows);
+        }
+
+        foreach (var row in Dedupe(rows))
+        {
+            foreach (var syllable in row.Pinyin.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                _syllables.Add(syllable);
+            }
+
+            var candidate = new Candidate
+            {
+                Text = row.Word,
+                Pinyin = row.Pinyin,
+                Initials = row.Initials,
+                Source = CandidateSource.Dictionary,
+                BaseFrequency = row.Base,
+                EntryIndex = row.Index,
+            };
+
+            Insert(_fullRoot, row.Pinyin.Replace(' ', '\0'), candidate);
+            if (row.Initials.Length > 0) Insert(_initialRoot, row.Initials, candidate);
         }
 
         _loaded = true;
@@ -68,7 +99,7 @@ public sealed class TrieDictionary : IPinyinDictionary
         return File.Exists(_dataPath) ? new[] { _dataPath } : Array.Empty<string>();
     }
 
-    private void LoadFile(string file)
+    private void ParseFile(string file, List<Row> rows)
     {
         foreach (var raw in File.ReadLines(file))
         {
@@ -82,22 +113,46 @@ public sealed class TrieDictionary : IPinyinDictionary
             var freq = parts.Length >= 4 && double.TryParse(parts[3], out var f) ? f : 1.0;
             if (string.IsNullOrEmpty(word) || string.IsNullOrEmpty(pinyin)) continue;
 
-            foreach (var syllable in pinyin.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            rows.Add(new Row
             {
-                _syllables.Add(syllable);
+                Word = word,
+                Pinyin = pinyin,
+                Initials = initials,
+                Base = Normalize(freq),
+                Index = rows.Count,
+            });
+        }
+    }
+
+    /// <summary>
+    /// 同一 (词, 拼音) 在多个 TSV 里重复时只留一条：取词频最大的那条（同频取先出现的）。
+    /// 两个词库（MIT 通用 + HSK 基础）有约一万条重叠，且词频口径不同——
+    /// 例如「世界杯」在 MIT 里是 1650、在 HSK 里是 8383。保留"先读到的那条"会让
+    /// 结果依赖文件顺序，也和 Zig 侧不一致（那边按 key + base 降序取第一条）。
+    /// </summary>
+    private static List<Row> Dedupe(List<Row> rows)
+    {
+        var keep = new Dictionary<(string, string), Row>(rows.Count);
+        var order = new List<Row>(rows.Count);
+
+        foreach (var row in rows)
+        {
+            var key = (row.Pinyin.Replace(' ', '\0'), row.Word);
+            if (keep.TryGetValue(key, out var existing))
+            {
+                if (row.Base > existing.Base)
+                {
+                    existing.Base = row.Base;
+                    existing.Index = row.Index;
+                }
+                continue;
             }
 
-            var candidate = new Candidate
-            {
-                Text = word,
-                Pinyin = pinyin,
-                Source = CandidateSource.Dictionary,
-                BaseFrequency = Normalize(freq),
-            };
-
-            Insert(_fullRoot, pinyin.Replace(' ', '\0'), candidate);
-            Insert(_initialRoot, initials, candidate);
+            keep[key] = row;
+            order.Add(row);
         }
+
+        return order;
     }
 
     private double Normalize(double freq) =>
@@ -134,18 +189,29 @@ public sealed class TrieDictionary : IPinyinDictionary
         var tokens = PinyinSegmenter.Segment(key, _syllables);
         CollectFull(_fullRoot, tokens, results);
 
-        // 2. 首字母兜底：全拼无命中时，再按首字母索引补充（如 "sj" -> 世界/时间）。
-        if (results.Count == 0)
+        if (results.Count > 0)
         {
+            // 精确匹配 = 词条音节数与查询音节数一致（等价于 Zig 侧的 key 长度相等）。
+            int fullKeyLen = tokens.Sum(t => t.Length) + Math.Max(0, tokens.Count - 1);
+            foreach (var c in results) c.Exact = c.Pinyin.Length == fullKeyLen;
+        }
+        else
+        {
+            // 2. 首字母兜底：全拼无命中时，再按首字母索引补充（如 "sj" -> 世界/时间）。
             Collect(_initialRoot, key, results);
+            foreach (var c in results) c.Exact = c.Initials.Length == key.Length;
         }
 
-        return results
+        // 去重后按四级全序排一遍再截断：这样"截断前的 300 条"与 Zig 侧 collectTopK
+        // 取到的集合一致，跨引擎对拍才有意义（见 Candidate.CompareKey）。
+        var ordered = results
             .GroupBy(c => c.Text)
             .Select(g => g.First())
-            .OrderByDescending(c => c.BaseFrequency)
-            .Take(MaxRecall)
             .ToList();
+        ordered.Sort(Candidate.CompareKey);
+
+        if (ordered.Count > MaxRecall) ordered.RemoveRange(MaxRecall, ordered.Count - MaxRecall);
+        return ordered;
     }
 
     /// <summary>

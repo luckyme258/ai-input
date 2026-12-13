@@ -78,7 +78,16 @@ public class CandidateRanker
             c.Score = score;
         }
 
-        return list.OrderByDescending(c => c.Score).ToList();
+        // 排序必须是全序：先看分数，分数相同再走 Candidate.CompareKey
+        // （精确匹配 → 基础词频 → 短词优先 → 词条序号）。
+        // 只按 Score 排的话，基础词频普遍为 1.0 时顺序会退化成"词库迭代序"，
+        // 每次运行都可能不同，也没法和 Zig 引擎对拍。
+        list.Sort(static (a, b) =>
+        {
+            int byScore = b.Score.CompareTo(a.Score);
+            return byScore != 0 ? byScore : Candidate.CompareKey(a, b);
+        });
+        return list;
     }
 
     private static readonly IReadOnlyDictionary<string, long> EmptyLong =

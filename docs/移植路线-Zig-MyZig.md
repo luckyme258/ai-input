@@ -629,6 +629,44 @@ Windows PowerShell 5.1 读 UTF-8 无 BOM 脚本会把中文和引号一起搞坏
 建议 A：真正的输入法不该有"不可复现的排序"，而且这一步做完，双跑就从"看差异"变成"守一致"，
 后面接 TSF 才有回归基线。
 
+### 9.11 走 A：四级全序搬回 C#，双跑 12/12 一致（已落地）
+
+改动三处，都在 C# 侧，Zig 一行没动：
+
+| 位置 | 内容 |
+|---|---|
+| `Candidate` | 新增 `Exact` / `Initials` / `EntryIndex`，以及静态 `CompareKey`（四级全序） |
+| `TrieDictionary.Recall` | 召回后先算 exact、按 `CompareKey` 排、再截断 300；补 `EntryIndex`（= TSV 行号） |
+| `CandidateRanker.Rank` | `OrderByDescending(Score)` → `Sort(Score desc, 同分 `CompareKey`)` |
+
+**额外挖出一个真问题：两个词库的重复词条口径不一致。**
+
+`common-mit.tsv`（78,204 条）和 `hsk-basic.tsv`（11,378 条）有重叠，同一词的词频还不一样：
+
+```
+世界杯    MIT 1650        HSK 8383
+时节      MIT 494         HSK 15011
+世界      MIT 3.44e4      HSK 238
+```
+
+原 C# 的做法是"先读到的那条赢"（`Insert` 里的同词去重），于是**结果取决于文件读取顺序**；
+Zig 侧按 key + base 降序取第一条，于是"词频大的赢"。两边各有各的理，但对不上。
+
+现在 C# 在建树**之前**统一去重：同一 (词, 拼音) 只留一条，取词频最大的（同频取先出现的）。
+这样 `EntryIndex` 也自然取到"高频那条的行号"，与 Zig 的 `idx` 一致——
+同分候选的第四级（序号）才能对得上。
+
+**对拍结果：12/12 全一致，退出码 0。**
+
+```
+✓ a  ✓ n  ✓ ni  ✓ nihao  ✓ nihaoma  ✓ shijie
+✓ zh ✓ zhong ✓ xian ✓ w ✓ ceshi ✓ shurufa
+全部 12 条一致 ✅
+```
+
+顺带补了 4 个单测守这条契约（重复词取高频、同分短词优先、同分精确匹配优先、召回结果满足全序），
+单测 **49/49 通过**；壳 Release 构建 0 警告。
+
 **已知限制（试打页阶段）**：Zig 侧在 `open` 时把 `profile.db` 读成内存快照，
 而学习写入仍在 C#（`SqliteProfileStore`）。所以**本次会话新学的词要重启才生效**。
 M3 接 TSF 前必须解决：要么 C 侧补 `ai_ime_learn`，要么定时重开句柄。

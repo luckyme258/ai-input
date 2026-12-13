@@ -54,6 +54,7 @@ public sealed class ZigDictionary : IPinyinDictionary, IPinyinEngine, IDisposabl
                 Pinyin = e.GetProperty("p").GetString() ?? string.Empty,
                 BaseFrequency = e.GetProperty("b").GetDouble(),
                 Score = e.GetProperty("s").GetDouble(),
+                Exact = e.TryGetProperty("e", out var ex) && ex.GetBoolean(),
                 Source = CandidateSource.Dictionary,
             });
         }

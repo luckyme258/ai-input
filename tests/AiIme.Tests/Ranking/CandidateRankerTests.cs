@@ -109,6 +109,39 @@ public class CandidateRankerTests
     }
 
     [Fact]
+    public void Rank_EqualScore_FallsBackToStableTotalOrder()
+    {
+        var store = new MemoryStore();
+        var ranker = new CandidateRanker(store);
+
+        // 三条同分候选：长短不同、序号不同。全序必须是
+        // 短词优先（甲/乙 长度相同则看序号）、长词最后，且与输入顺序无关。
+        var a = new Candidate { Text = "长词条", BaseFrequency = 0.5, EntryIndex = 1 };
+        var b = new Candidate { Text = "乙", BaseFrequency = 0.5, EntryIndex = 7 };
+        var c = new Candidate { Text = "甲", BaseFrequency = 0.5, EntryIndex = 3 };
+
+        var ranked = ranker.Rank(new[] { a, b, c }, new InputContext());
+
+        Assert.Equal(new[] { "甲", "乙", "长词条" }, ranked.Select(x => x.Text));
+    }
+
+    [Fact]
+    public void Rank_EqualScore_ExactMatchComesFirst()
+    {
+        var store = new MemoryStore();
+        var ranker = new CandidateRanker(store);
+
+        // 同分时"拼音完全匹配"优先：这是四级全序的第一级。
+        // 注意它只在同分时生效——分数本身仍由基础词频、个人词频、上下文决定。
+        var prefix = new Candidate { Text = "世界杯", BaseFrequency = 0.5, EntryIndex = 2 };
+        var exact = new Candidate { Text = "世界", BaseFrequency = 0.5, Exact = true, EntryIndex = 9 };
+
+        var ranked = ranker.Rank(new[] { prefix, exact }, new InputContext());
+
+        Assert.Equal("世界", ranked[0].Text);
+    }
+
+    [Fact]
     public void Rank_EmptyCandidateList_ReturnsEmpty()
     {
         var store = new MemoryStore();
