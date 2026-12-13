@@ -23,8 +23,7 @@ internal static class TsfDebugLog
         string.Equals(Environment.GetEnvironmentVariable("AIIME_TSF_DEBUG"), "1", StringComparison.OrdinalIgnoreCase);
 
     private static readonly string LogPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "AiIme", "logs", "tsf-debug.log");
+        AiIme.Core.EngineFactory.AppDataDirectory, "logs", "tsf-debug.log");
 
     public static bool IsEnabled => Enabled;
 

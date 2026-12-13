@@ -42,9 +42,49 @@ public static class EngineFactory
     /// </summary>
     public static string EngineModeFile => Path.Combine(AppDataDirectory, "engine.txt");
 
-    /// <summary>个人数据目录：<c>%LOCALAPPDATA%\AiIme</c>。</summary>
-    public static string AppDataDirectory => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AiIme");
+    /// <summary>个人数据目录：便携优先，见 <see cref="ResolveDataDirectory"/>。</summary>
+    public static string AppDataDirectory { get; } = ResolveDataDirectory();
+
+    /// <summary>
+    /// 数据目录三档，按优先级：
+    /// <list type="number">
+    /// <item><c>AIIME_HOME</c> 环境变量（测试、多实例、把数据放到别处）</item>
+    /// <item>程序目录下存在 <c>portable.txt</c> → 就用程序目录（便携版：拷走目录＝带走全部记忆）</item>
+    /// <item>默认 <c>%LOCALAPPDATA%\AiIme</c></item>
+    /// </list>
+    ///
+    /// 为什么第 2 档要一个显式标记文件、而不是"有 profile.db 就算便携"：
+    /// 用户把安装版目录误拷到别处不会突然换数据家；反过来便携包首发时也还没有 profile.db。
+    /// </summary>
+    private static string ResolveDataDirectory()
+    {
+        var env = Environment.GetEnvironmentVariable("AIIME_HOME");
+        if (!string.IsNullOrWhiteSpace(env)) return env;
+
+        try
+        {
+            if (File.Exists(Path.Combine(ModuleDirectory(), "portable.txt"))) return ModuleDirectory();
+        }
+        catch
+        {
+            // 目录不可读就落回默认，不能让输入法因为找目录失败起不来。
+        }
+
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AiIme");
+    }
+
+    /// <summary>
+    /// 本程序集（AiIme.Core.dll）所在目录。
+    ///
+    /// 不能用 <see cref="Environment.ProcessPath"/>：TSF 是被宿主加载的，
+    /// 那个进程是 notepad.exe，拿到的会是宿主的目录。
+    /// </summary>
+    private static string ModuleDirectory()
+    {
+        var location = typeof(EngineFactory).Assembly.Location;
+        if (!string.IsNullOrEmpty(location)) return Path.GetDirectoryName(location)!;
+        return AppContext.BaseDirectory;
+    }
 
     /// <summary>
     /// 按默认路径组装引擎。词典目录由 <see cref="DictPaths.ResolveDefaultDirectory(string?)"/> 定位；
@@ -144,9 +184,7 @@ public static class EngineFactory
     {
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AiIme");
-            var path = Path.Combine(dir, "profile.db");
+            var path = Path.Combine(AppDataDirectory, "profile.db");
             return File.Exists(path) ? path : null;
         }
         catch

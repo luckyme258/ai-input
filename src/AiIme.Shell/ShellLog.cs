@@ -20,8 +20,7 @@ internal static class ShellLog
 
     private static string BuildPath()
     {
-        var dir = System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AiIme");
+        var dir = AiIme.Core.EngineFactory.AppDataDirectory;
         Directory.CreateDirectory(dir);
         return System.IO.Path.Combine(dir, "shell.log");
     }

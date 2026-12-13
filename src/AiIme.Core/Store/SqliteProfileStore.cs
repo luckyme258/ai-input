@@ -43,9 +43,8 @@ public sealed class SqliteProfileStore : IUserProfileStore, IDisposable
 
     private static string DefaultDataSource()
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AiIme");
+        // 统一走 EngineFactory 的数据目录判定：便携版会把 profile.db 落在程序目录里。
+        var dir = EngineFactory.AppDataDirectory;
         Directory.CreateDirectory(dir);
         return Path.Combine(dir, "profile.db");
     }

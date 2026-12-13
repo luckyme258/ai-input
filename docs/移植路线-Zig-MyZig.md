@@ -823,6 +823,83 @@ $t = [type]::GetTypeFromCLSID('{8f3c2a10-7d44-4c9b-9e2a-1b6d5a7c8f90}')
 `comhost.dll` / `.deps.json` / `.runtimeconfig.json`，只剩一个 `aiime.dll` 和宿主侧的少量粘合代码。
 到那时"装个输入法"才真的等于"解压 + 注册"。
 
+### 9.15 便携版：一次 UAC，之后免维护
+
+用户要的是"便携"。先把话说清楚：**TSF 输入法做不到双击即用**，它靠注册表里的 CLSID 和语言
+profile 被系统发现，没有"从目录里加载"这回事。所以便携能争取的是：目录自包含、只写用户级键、
+一条命令装、一条命令卸、换目录只改一处。
+
+**实测：一半能 per-user，一半不能**
+
+| 测什么 | 做法 | 结果 |
+|---|---|---|
+| COM 类注册 | 删掉 `HKLM\...\Classes\CLSID\{…}`，只留 `HKCU\Software\Classes\CLSID\{…}`，用 PowerShell 5.1 的 `CoCreateInstance` | **成功**。per-user 完全够，不需要管理员 |
+| TIP profile | 删掉 `HKLM\...\CTF\TIP\{…}`，在 `HKCU\...\CTF\TIP\{…}` 建同结构（Description+Enable），用 `GetLanguageProfileDescription` 探针查 | **失败 E_FAIL**；机器级那份在时探针返回 `"ai-input 拼音"` |
+
+旁证：本机微软拼音是 HKLM 定义 profile、HKCU 只存 `Enable=1`。HKCU 那份管的是"这个用户启没启用"，
+不管"这个输入法是什么"。
+
+结论：
+
+```
+一次性（要一次 UAC）  HKLM\...\CTF\TIP\{CLSID}\LanguageProfile\0x00000804\{PROFILE}  +  Category
+之后永久（零权限）    HKCU\Software\Classes\CLSID\{CLSID}\InprocServer32 → 当前目录
+```
+
+**任何 TSF 输入法都躲不开这一次提权**，跟壳用什么语言无关。便携 ≠ 零安装，等于"一次 UAC + 之后免维护"。
+
+**数据也要跟着走**
+
+`EngineFactory.AppDataDirectory` 改成三档：
+
+```
+AIIME_HOME 环境变量  >  程序目录下有 portable.txt 就写程序目录  >  默认 %LOCALAPPDATA%\AiIme
+```
+
+用显式标记文件而不是"有 profile.db 就算便携"：安装版目录被误拷不会突然换数据家，便携包首发时
+也还没有 profile.db。顺手把 `SqliteProfileStore` / `ShellLog` / `TsfDebugLog` 全部改成走这个目录，
+之前是各自拼 `%LOCALAPPDATA%\AiIme`——四处独立，改一处就会漏三处。
+
+`ModuleDirectory()` 用 `typeof(EngineFactory).Assembly.Location`，不用 `Environment.ProcessPath`：
+TSF 是被宿主加载的，后者拿到的是 `notepad.exe` 的目录。
+
+**四个脚本（`scripts\`，随包分发）**
+
+| 脚本 | 干什么 | 权限 |
+|---|---|---|
+| `install.ps1` | 查文件 → 查 .NET 8 桌面运行时 → 写 `portable.txt`（可选写 `engine.txt`）→ 写 HKCU 类注册 → 缺机器级 profile 才提权一次 | 末步一次 UAC |
+| `uninstall.ps1` | 删 HKCU 类注册 → 提权删 HKLM profile/类别/CLSID → `-PurgeData` 才动数据 | 末步一次 UAC |
+| `relocate.ps1` | 把 HKCU 的 `InprocServer32` 重指到"脚本所在包"的当前路径 | 无 |
+| `selftest.ps1` | 六项：位数 / 文件 / 运行时可达性 / 注册表 / **探针问一次系统** / 引擎与文件对应 | 无 |
+
+`selftest` 里唯一"真的问了系统"的是那个探针（`ITfInputProcessorProfiles::GetLanguageProfileDescription`），
+其余都是看现场。它比"看键在不在"强的地方：key 在但系统不认（比如缺类别、profile 结构不对），只有它能发现。
+
+**验证记录**
+
+```
+install.ps1 (首次)            文件/运行时/portable.txt/HKCU/机器级 五项 OK
+install.ps1 -EngineMode zig   同上，engine.txt 落到包内
+selftest.ps1                  [1]~[6] 全 PASS，探针"系统认得: ai-input 拼音"
+uninstall.ps1                 HKCU 删；HKLM TIP/类别/CLSID 全删；数据保留 ✓
+install.ps1（重装）            三项键全部恢复，selftest 仍全 PASS
+relocate.ps1（拷到另一目录）    旧→新指向正确，新目录 selftest 仍全 PASS
+AiIme.Smoke（在新目录跑）       mode=zig、引擎=Zig、召回正常、学习生效；
+                              profile.db 落在该目录内，%LOCALAPPDATA% 那份 LastWriteTime 未变
+C# 单测                        50/50
+```
+
+最后一行是这次改动的关键证明：**数据真的跟着目录走了**，不是只改了个路径常量。
+
+**踩到的坑**
+
+- 脚本必须存成 **UTF-8 BOM**。Windows PowerShell 5.1 读无 BOM 的 UTF-8 会把中文和引号搞坏。
+- `selftest` 的"数据目录"必须用**和运行时同一套规则**算，否则它读的 `engine.txt` 不是引擎读的那个
+  （第一版就报了"模式=zig、来源=%LOCALAPPDATA%"，而包内其实没有 engine.txt，是假绿灯）。
+- 清理测试键时别用 `Remove-Item HKCU:\...\CTF\TIP -Recurse`：那棵树里还有**微软拼音**的 `Enable`，
+  会一起删掉。要删就删自己那个 CLSID 子键。
+- 删 HKLM CLSID 之前先 `reg export` 备份，这台机器上就是这么来回的。
+
 ## 附：一图流
 ```
 宿主进程（Chrome / Word …）
