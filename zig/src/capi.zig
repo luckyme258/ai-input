@@ -181,7 +181,11 @@ pub export fn ai_ime_recall(
         writeJsonStr(w, c.text) catch return null;
         w.writeAll(",\"p\":") catch return null;
         writeJsonStr(w, c.pinyin) catch return null;
-        w.print(",\"s\":{d:.4},\"e\":{s}}}", .{ c.score, if (c.exact) "true" else "false" }) catch return null;
+        w.print(",\"s\":{d:.4},\"e\":{s},\"b\":{d:.4}}}", .{
+            c.score,
+            if (c.exact) "true" else "false",
+            c.base_freq,
+        }) catch return null;
     }
     w.writeByte(']') catch return null;
 

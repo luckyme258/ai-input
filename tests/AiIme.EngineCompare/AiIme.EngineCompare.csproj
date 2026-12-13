@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    M3 灰度用的双跑对拍工具：同一批拼音分别喂给 C# 引擎和 Zig 引擎，
+    逐条比较前 N 个候选。这是"两边候选 100% 一致"这条验收标准的执行者。
+
+    不是单测：它要真的加载 89k 词典和 aiime.dll，跑起来才有意义。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>AiIme.EngineCompare</RootNamespace>
+    <AssemblyName>aiime-compare</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\AiIme.Core\AiIme.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(MSBuildThisFileDirectory)..\..\zig\zig-out\bin\aiime.dll')">
+    <None Include="$(MSBuildThisFileDirectory)..\..\zig\zig-out\bin\aiime.dll" Link="aiime.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(MSBuildThisFileDirectory)..\..\zig\dict.bin')">
+    <None Include="$(MSBuildThisFileDirectory)..\..\zig\dict.bin" Link="dict.bin" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

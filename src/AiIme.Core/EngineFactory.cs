@@ -2,6 +2,7 @@ using AiIme.Core.Dictionary;
 using AiIme.Core.Learning;
 using AiIme.Core.Ranking;
 using AiIme.Core.Store;
+using AiIme.Core.Zig;
 
 namespace AiIme.Core;
 
@@ -14,18 +15,37 @@ public sealed record EngineBundle(
     IPinyinDictionary Dictionary,
     HabitLearner Learner,
     CandidateRanker Ranker,
-    IUserProfileStore Store);
+    IUserProfileStore Store)
+{
+    /// <summary>当前跑的是不是 Zig 引擎（灰度时用来显示状态）。</summary>
+    public bool IsZig => Dictionary is ZigDictionary;
+}
 
 /// <summary>
 /// 引擎组装工厂：加载本地词典、打开本机记忆库，创建学习与排序组件。
+///
+/// 两套引擎共存，用环境变量 <c>AIIME_ENGINE=zig</c> 切换，默认仍是 C#。
+/// 这样灰度/回滚只需要改一个配置项，不用重编译——见路线文档 M3。
 /// </summary>
 public static class EngineFactory
 {
+    /// <summary>设为 <c>zig</c> 时改用 aiime.dll；其他任何值（含未设置）走 C# Trie。</summary>
+    public const string EngineModeVariable = "AIIME_ENGINE";
+
     /// <summary>
     /// 按默认路径组装引擎。词典目录由 <see cref="DictPaths.ResolveDefaultDirectory(string?)"/> 定位；
     /// <paramref name="anchorDirectory"/> 为外壳提供的程序集目录锚点（comhost 下 BaseDirectory 可能为空）。
     /// </summary>
     public static EngineBundle Create(string? anchorDirectory = null)
+    {
+        var mode = Environment.GetEnvironmentVariable(EngineModeVariable);
+        return IsZigMode(mode) ? CreateZig(anchorDirectory) : CreateManaged(anchorDirectory);
+    }
+
+    private static bool IsZigMode(string? mode)
+        => string.Equals(mode, "zig", StringComparison.OrdinalIgnoreCase);
+
+    private static EngineBundle CreateManaged(string? anchorDirectory)
     {
         var store = new SqliteProfileStore();
 
@@ -36,5 +56,76 @@ public static class EngineFactory
         var ranker = new CandidateRanker(store);
 
         return new EngineBundle(dictionary, learner, ranker, store);
+    }
+
+    /// <summary>
+    /// Zig 引擎：词典与排序都在 DLL 里，C# 只保留"学习写入"这一侧。
+    ///
+    /// 学习仍然写 profile.db（SqliteProfileStore 不变），但 Zig 侧在 open 时把整库读成
+    /// 内存快照，所以**本次会话里新学的词要重启才生效**。这是试打页阶段的已知限制，
+    /// 记在路线文档里；M3 接 TSF 之前要解决（要么 C 侧补写接口，要么定时重开）。
+    /// </summary>
+    private static EngineBundle CreateZig(string? anchorDirectory)
+    {
+        var store = new SqliteProfileStore();
+
+        var dictPath = ResolveZigDictionaryPath(anchorDirectory);
+        var profilePath = ResolveProfilePath();
+
+        var engine = ZigEngine.Open(dictPath, profilePath);
+        var dictionary = new ZigDictionary(engine);
+
+        var learner = new HabitLearner(store);
+        var ranker = new PassThroughRanker();
+
+        return new EngineBundle(dictionary, learner, ranker, store);
+    }
+
+    /// <summary>
+    /// 找 Zig 能吃的词典：优先 <c>dict.bin</c>（预编译，21 ms），退而求其次用 TSV 目录
+    /// （216 ms）。Zig 侧 Dict.open 靠文件头 magic 自己识别，所以两种都能直接传。
+    /// </summary>
+    private static string ResolveZigDictionaryPath(string? anchorDirectory)
+    {
+        var env = Environment.GetEnvironmentVariable("AIIME_ZIG_DICT");
+        if (!string.IsNullOrWhiteSpace(env) && (File.Exists(env) || Directory.Exists(env))) return env;
+
+        var baseDir = ResolveBaseDirectory(anchorDirectory);
+
+        foreach (var candidate in new[]
+                 {
+                     Path.Combine(baseDir, "dict.bin"),
+                     Path.Combine(baseDir, "data", "dict.bin"),
+                 })
+        {
+            if (File.Exists(candidate)) return candidate;
+        }
+
+        // 没有 dict.bin 就用原始 TSV 目录；Zig 侧读 TSV 慢 10 倍但结果一致。
+        return DictPaths.ResolveDefaultDirectory(anchorDirectory);
+    }
+
+    private static string? ResolveProfilePath()
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AiIme");
+            var path = Path.Combine(dir, "profile.db");
+            return File.Exists(path) ? path : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string ResolveBaseDirectory(string? anchorDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(anchorDirectory)) return anchorDirectory;
+        var module = Environment.ProcessPath;
+        return string.IsNullOrWhiteSpace(module)
+            ? AppContext.BaseDirectory
+            : Path.GetDirectoryName(module)!;
     }
 }

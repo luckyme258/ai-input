@@ -67,8 +67,15 @@ public partial class MainWindow : Window
         _items.Clear();
         if (string.IsNullOrEmpty(query)) return;
 
-        var recalled = _dictionary.Recall(query);
-        var ranked = _ranker.Rank(recalled, BuildContext());
+        var context = BuildContext();
+
+        // 两条路：
+        //   * 实现了 IPinyinEngine 的（Zig）——一次调用就召回 + 排好序，不能再过 C# 排序器；
+        //   * 老路（TrieDictionary）——召回后用 CandidateRanker 打分排序。
+        // 这里不是临时分支，是 M3 灰度要的"双跑"入口：同一个窗口能跑两套引擎。
+        var ranked = _dictionary is IPinyinEngine zig
+            ? zig.Recall(query, context, 20)
+            : _ranker.Rank(_dictionary.Recall(query), context);
 
         var index = 1;
         foreach (var c in ranked.Take(20))

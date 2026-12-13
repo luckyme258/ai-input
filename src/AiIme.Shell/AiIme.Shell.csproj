@@ -18,4 +18,20 @@
     <ProjectReference Include="..\AiIme.Core\AiIme.Core.csproj" />
   </ItemGroup>
 
+  <!--
+    aiime.dll 由 zig 构建产出（zig\zig-out\bin\aiime.dll）。
+    存在就拷到输出目录，不存在也照常编译——C# 引擎路径不依赖它，
+    这样没装 zig 的机器/CI 仍能出包。
+  -->
+  <ItemGroup Condition="Exists('$(MSBuildThisFileDirectory)..\..\zig\zig-out\bin\aiime.dll')">
+    <None Include="$(MSBuildThisFileDirectory)..\..\zig\zig-out\bin\aiime.dll" Link="aiime.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!--
+    dict.bin（预编译词典，21 ms 加载）同理：有就带，没有就让 Zig 退回读 TSV 目录。
+  -->
+  <ItemGroup Condition="Exists('$(MSBuildThisFileDirectory)..\..\zig\dict.bin')">
+    <None Include="$(MSBuildThisFileDirectory)..\..\zig\dict.bin" Link="dict.bin" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
