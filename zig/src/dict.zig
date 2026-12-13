@@ -52,7 +52,9 @@ pub const Stats = struct {
     full_keys: usize,
     initial_keys: usize,
     syllables: usize,
-    files: usize,
+    /// 热门前缀表：前缀个数与槽位总数（诊断用）
+    hot_prefixes: usize = 0,
+    hot_slots: usize = 0,    files: usize,
     bytes: usize,
     parse_ms: f64 = 0,
     index_ms: f64 = 0,
@@ -65,6 +67,11 @@ pub const Dict = struct {
     full: []KeyItem = &.{},
     initials: []KeyItem = &.{},
     syllable_list: []const []const u8 = &.{},
+    /// 热门前缀表：1~2 个字母的整串前缀 → 预先排好的 top-300 词条下标（扁平存放）。
+    /// 存在的意义：不做表的首次按键要走「3,500 条里选前 300」（0.5~1.6 ms），
+    /// 查表只是 300 次顺序读（几十微秒）。M2 的 dict.bin 会直接把这块落盘。
+    hot: []HotEntry = &.{},
+    hot_idx: []u32 = &.{},
     stats: Stats = .{ .entries = 0, .full_keys = 0, .initial_keys = 0, .syllables = 0, .files = 0, .bytes = 0 },
 
     pub const max_recall: usize = 300;
@@ -91,6 +98,15 @@ pub const Dict = struct {
     }
 
     const Probe = struct { pfx: u64, key: []const u8 };
+
+const HotEntry = struct {
+    /// 前缀字节（1~6 字节），按字节序升序排列，可二分
+    key: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
+    len: u8 = 0,
+    /// hot_idx 的起点
+    start: u32 = 0,
+    count: u16 = 0,
+};
 
     fn cmpProbe(p: Probe, it: KeyItem) std.math.Order {
         if (p.pfx != it.pfx) return if (p.pfx < it.pfx) .lt else .gt;
@@ -197,11 +213,17 @@ pub const Dict = struct {
         self.full = full.items;
         self.initials = init_.items;
         self.syllable_list = syl_list.items;
+
+        // 热门前缀表必须在 full 排序之后建（依赖有序区间的二分）。
+        try self.buildHot(a);
+
         self.stats = .{
             .entries = self.entries.len,
             .full_keys = self.full.len,
             .initial_keys = self.initials.len,
             .syllables = self.syllable_list.len,
+            .hot_prefixes = self.hot.len,
+            .hot_slots = self.hot_idx.len,
             .files = files.items.len,
             .bytes = total_bytes,
             .parse_ms = parse_ms,
@@ -234,6 +256,9 @@ pub const Dict = struct {
 
         var buf: [max_recall]model.Candidate = undefined;
 
+        // 热门前缀表命中（整串输入等于某个前缀键），直接给排好的 300 条。
+        if (self.lookupHot(key, &buf)) |hn| return try alloc.dupe(model.Candidate, buf[0..hn]);
+
         // 区间上界：key + 0xFF。键字节集里没有 0xFF，所以「以 key 开头」⇔「key <= k < key@0xFF」。
         // 这样热循环里只比 pfx/base，不再逐条解引用 key 字节（单字母前缀能省掉上万次随机读）。
         var ext_buf: [162]u8 = undefined;
@@ -259,6 +284,121 @@ pub const Dict = struct {
 
         return try alloc.dupe(model.Candidate, buf[0..n]);
     }
+
+    /// 查热门前缀表；命中则把 300 条候选还原进 buf，返回条数。
+    fn lookupHot(self: *const Dict, key: []const u8, buf: []model.Candidate) ?usize {
+        if (self.hot.len == 0) return null;
+
+        var lo: usize = 0;
+        var hi: usize = self.hot.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const h = self.hot[mid];
+            const order = std.mem.order(u8, key, h.key[0..h.len]);
+            switch (order) {
+                .lt => hi = mid,
+                .gt => lo = mid + 1,
+                .eq => {
+                    const cnt: usize = h.count;
+                    const from = h.start;
+                    for (0..cnt) |j| {
+                        const raw = self.hot_idx[from + j];
+                        const e = self.entries[hotIdx(raw)];
+                        buf[j] = .{
+                            .text = e.word,
+                            .pinyin = e.pinyin,
+                            .base_freq = e.base,
+                            .idx = hotIdx(raw),
+                            .exact = (raw & hot_exact_bit) != 0,
+                        };
+                    }
+                    return cnt;
+                },
+            }
+        }
+        return null;
+    }
+
+    /// hot_idx 的最高位用来标记「拼音完全匹配」，低 31 位是词条下标。
+    const hot_exact_bit: u32 = 1 << 31;
+
+    fn hotIdx(raw: u32) u32 {
+        return raw & (hot_exact_bit - 1);
+    }
+
+    /// 建热门前缀表。候选前缀 = 全部 1~2 字母 + 全部长度 ≥3 的合法音节
+    /// （打 "zhong" 这种完整音节也就落进表里，不必再扫 794 条键）。
+    /// 只对「区间 > 300 条」的前缀真正落表，其余前缀查不到就直接走通用路径。
+    fn buildHot(self: *Dict, a: std.mem.Allocator) !void {
+        var hot: std.ArrayListUnmanaged(HotEntry) = .empty;
+        var flat: std.ArrayListUnmanaged(u32) = .empty;
+
+        var buf: [max_recall]model.Candidate = undefined;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+
+        // 先把候选前缀收集齐、按字节序排序去重，保证 hot 数组可二分。
+        var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+        const letters = "abcdefghijklmnopqrstuvwxyz";
+        var p2: [2]u8 = undefined;
+        for (letters) |c1| {
+            p2[0] = c1;
+            try keys.append(a, try a.dupe(u8, p2[0..1]));
+            for (letters) |c2| {
+                p2[1] = c2;
+                try keys.append(a, try a.dupe(u8, p2[0..2]));
+            }
+        }
+        for (self.syllable_list) |s| {
+            if (s.len > 2 and s.len <= 6) try keys.append(a, s);
+        }
+        std.mem.sortUnstable([]const u8, keys.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lt);
+
+        var prev: []const u8 = &.{};
+        for (keys.items) |k| {
+            if (std.mem.eql(u8, k, prev)) continue;
+            prev = k;
+            try self.addHotPrefix(a, k, &hot, &flat, &buf, &seen);
+        }
+
+        self.hot = hot.items;
+        self.hot_idx = flat.items;
+    }
+
+    fn addHotPrefix(
+        self: *Dict,
+        a: std.mem.Allocator,
+        key: []const u8,
+        hot: *std.ArrayListUnmanaged(HotEntry),
+        flat: *std.ArrayListUnmanaged(u32),
+        buf: []model.Candidate,
+        seen: *std.StringHashMapUnmanaged(void),
+    ) !void {
+        var ext_buf: [8]u8 = undefined;
+        @memcpy(ext_buf[0..key.len], key);
+        ext_buf[key.len] = 0xFF;
+        const ext = ext_buf[0 .. key.len + 1];
+
+        const lo = Probe{ .pfx = packPfx(key), .key = key };
+        const hi = Probe{ .pfx = packPfx(ext), .key = ext };
+        const start = std.sort.lowerBound(KeyItem, self.full, lo, cmpProbe);
+        const end = std.sort.lowerBound(KeyItem, self.full, hi, cmpProbe);
+        if (end - start <= max_recall) return; // 区间本来就小，不需要表
+
+        // 收集时借用同一个去重表；每轮清空即可（容量保留）。
+        seen.clearRetainingCapacity();
+        const n = self.collectTopK(self.full, key, ext, buf, seen, a);
+        seen.clearRetainingCapacity();
+
+        var h = HotEntry{ .len = @intCast(key.len), .start = @intCast(flat.items.len), .count = @intCast(n) };
+        @memcpy(h.key[0..key.len], key);
+        try hot.append(a, h);
+        for (buf[0..n]) |c| try flat.append(a, c.idx | (if (c.exact) hot_exact_bit else 0));
+    }
+
 
     fn collectTopK(
         self: *const Dict,
@@ -286,42 +426,69 @@ pub const Dict = struct {
             const it = items[i];
             const e = self.entries[it.idx];
             if (seen.contains(e.word)) continue;
-            buf[n] = .{ .text = e.word, .pinyin = e.pinyin, .base_freq = e.base };
+            buf[n] = .{
+                .text = e.word,
+                .pinyin = e.pinyin,
+                .base_freq = e.base,
+                .idx = it.idx,
+                .exact = (it.key.len == key.len),
+            };
             n += 1;
             seen.put(seen_alloc, e.word, {}) catch {};
         }
 
         if (n == k) {
-            heapifyMin(buf);
+            heapifyWorst(buf);
             while (i < end) : (i += 1) {
                 const it = items[i];
-                if (it.base <= buf[0].base_freq) continue;
+                const exact = (it.key.len == key.len);
+                // 比当前最差还差就跳过。三条廉价先决条件把绝大多数条目挡在 better() 之外：
+                // 拼音不是完全匹配而当前最差是完全匹配 → 直接跳；base 更低 → 跳；
+                // base 相同但词更长 → 跳（better 后两个关键字是词短优先、下标序）。
+                const worst = buf[0];
+                if (!exact and worst.exact) continue;
+                if (it.base < worst.base_freq) continue;
+                if (it.base == worst.base_freq and self.entries[it.idx].word.len > worst.text.len) continue;
 
                 const e = self.entries[it.idx];
                 if (seen.contains(e.word)) continue;
 
-                buf[0] = .{ .text = e.word, .pinyin = e.pinyin, .base_freq = e.base };
-                siftDownMin(buf, 0);
+                const cand = model.Candidate{
+                    .text = e.word,
+                    .pinyin = e.pinyin,
+                    .base_freq = e.base,
+                    .idx = it.idx,
+                    .exact = exact,
+                };
+                if (!model.better(cand, worst)) continue;
+
+                buf[0] = cand;
+                siftDownWorst(buf, 0);
                 seen.put(seen_alloc, e.word, {}) catch {};
             }
         }
 
         std.mem.sortUnstable(model.Candidate, buf[0..n], {}, struct {
             fn lt(_: void, x: model.Candidate, y: model.Candidate) bool {
-                return x.base_freq > y.base_freq;
+                return model.better(x, y);
             }
         }.lt);
         return n;
     }
 
-    fn siftDownMin(buf: []model.Candidate, start: usize) void {
+    /// 堆顶是「最差」那条，方便一步淘汰。
+    fn isWorse(a: model.Candidate, b: model.Candidate) bool {
+        return model.better(b, a);
+    }
+
+    fn siftDownWorst(buf: []model.Candidate, start: usize) void {
         const n = buf.len;
         var parent = start;
         while (true) {
             var child = 2 * parent + 1;
             if (child >= n) return;
-            if (child + 1 < n and buf[child + 1].base_freq < buf[child].base_freq) child += 1;
-            if (buf[parent].base_freq <= buf[child].base_freq) return;
+            if (child + 1 < n and isWorse(buf[child + 1], buf[child])) child += 1;
+            if (!isWorse(buf[child], buf[parent])) return;
             const tmp = buf[parent];
             buf[parent] = buf[child];
             buf[child] = tmp;
@@ -329,11 +496,11 @@ pub const Dict = struct {
         }
     }
 
-    fn heapifyMin(buf: []model.Candidate) void {
+    fn heapifyWorst(buf: []model.Candidate) void {
         var i = buf.len / 2;
         while (i > 0) {
             i -= 1;
-            siftDownMin(buf, i);
+            siftDownWorst(buf, i);
         }
     }
 

@@ -13,7 +13,29 @@ pub const Candidate = struct {
     base_freq: f64,
     /// 排序分，由 rank 层写入
     score: f64 = 0,
+    /// 词条下标（仅引擎内部用于热门前缀表；过 C ABI 时一律置 0）
+    idx: u32 = 0,
+    /// 拼音与输入完全相等（而不是只匹配了前缀）
+    exact: bool = false,
 };
+
+/// 候选的确定顺序（越靠前越好）：
+///   1. 拼音完全匹配优先于"只是前缀匹配"：打 ni 时"你"要排在"年"(nian) 前面
+///   2. 基础词频降序
+///   3. 同频时短词优先（"世界" 排在 "世界大战" 前面）——这条是给用户的，不是给算法的
+///   4. 仍相同则按词条下标（= 词典文件加载序，也就是 common-mit 在 hsk-basic 之前）
+/// 第 1 条是实测补上的：词典里几乎所有词的 baseFreq 都被归一化成 1.0，
+/// 于是第 2 条形同虚设，排序完全由后两条决定，才会出现“ni→年”“xian→向”这种结果。
+/// 第 4 条只承担"确定性兜底"：早期用文本字节序，但字符串比较在热路径上贵
+/// （同频同长的候选极多，实测 xian 召回 486 µs 里大半耗在这），而字节序对用户没有意义。
+/// 下标同样确定、可复现，且与键区排序（key, base desc, idx asc）一致，堆里可以先到先得。
+/// 注意：C# 的同分顺序依赖 Dictionary 迭代顺序，不可复现，这里明确换成规则。
+pub fn better(a: Candidate, b: Candidate) bool {
+    if (a.exact != b.exact) return a.exact;
+    if (a.base_freq != b.base_freq) return a.base_freq > b.base_freq;
+    if (a.text.len != b.text.len) return a.text.len < b.text.len;
+    return a.idx < b.idx;
+}
 
 pub const Source = enum { dictionary, learned, user_phrase };
 

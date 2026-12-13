@@ -108,11 +108,13 @@ fn runBench(
         gpa.destroy(d);
     }
 
-    try w.print("词条 {d}｜全拼键 {d}｜首字母键 {d}｜音节 {d}｜源 {d:.2} MB｜解析 {d:.1} ms｜建索引 {d:.1} ms｜排序 {d:.1} ms\n", .{
+    try w.print("词条 {d}｜全拼键 {d}｜首字母键 {d}｜音节 {d}｜热门前缀 {d}({d} 槽)｜源 {d:.2} MB｜解析 {d:.1} ms｜建索引 {d:.1} ms｜排序 {d:.1} ms\n", .{
         d.stats.entries,
         d.stats.full_keys,
         d.stats.initial_keys,
         d.stats.syllables,
+        d.stats.hot_prefixes,
+        d.stats.hot_slots,
         @as(f64, @floatFromInt(d.stats.bytes)) / (1024.0 * 1024.0),
         d.stats.parse_ms,
         d.stats.index_ms,
