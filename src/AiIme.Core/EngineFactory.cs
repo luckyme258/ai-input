@@ -61,9 +61,9 @@ public static class EngineFactory
     /// <summary>
     /// Zig 引擎：词典与排序都在 DLL 里，C# 只保留"学习写入"这一侧。
     ///
-    /// 学习仍然写 profile.db（SqliteProfileStore 不变），但 Zig 侧在 open 时把整库读成
-    /// 内存快照，所以**本次会话里新学的词要重启才生效**。这是试打页阶段的已知限制，
-    /// 记在路线文档里；M3 接 TSF 之前要解决（要么 C 侧补写接口，要么定时重开）。
+    /// 学习仍然写 profile.db（SqliteProfileStore 不变，磁盘唯一写者），
+    /// 写成功后通过 <see cref="ILearnSink"/> 把同一份增量同步给 C 侧内存快照
+    /// （<c>ai_ime_learn*</c>），所以本次会话新学的词**立刻生效**，不必重启。
     /// </summary>
     private static EngineBundle CreateZig(string? anchorDirectory)
     {
@@ -75,7 +75,7 @@ public static class EngineFactory
         var engine = ZigEngine.Open(dictPath, profilePath);
         var dictionary = new ZigDictionary(engine);
 
-        var learner = new HabitLearner(store);
+        var learner = new HabitLearner(store, dictionary);
         var ranker = new PassThroughRanker();
 
         return new EngineBundle(dictionary, learner, ranker, store);

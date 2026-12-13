@@ -25,6 +25,37 @@ public class HabitLearnerBehaviorTests
     }
 
     [Fact]
+    public void RecordCommit_MirrorsIncrementsToLearnedSink()
+    {
+        // 磁盘写者只有一个（store），内存快照由 sink 同步；
+        // 两者收到的增量必须一模一样，否则 C# 和 Zig 的分数会慢慢漂开。
+        var store = new MemoryStore();
+        var sink = new RecordingSink();
+        var learner = new HabitLearner(store, sink);
+        var context = new InputContext { PreviousWords = new[] { "今天", "天气" } };
+
+        learner.RecordCommit("不错", context, wasCorrection: true);
+
+        Assert.Equal(("不错", 2.0), sink.Word);
+        Assert.Equal(("天气", "不错"), sink.Bigram);
+        Assert.Equal(("今天", "天气", "不错"), sink.Trigram);
+
+        // 纠正权重也要和 store 保持一致
+        Assert.Equal(2.0, store.GetWordFrequency("不错"));
+    }
+
+    private sealed class RecordingSink : ILearnSink
+    {
+        public (string Word, double Weight) Word { get; private set; }
+        public (string Prev, string Next) Bigram { get; private set; }
+        public (string W1, string W2, string Next) Trigram { get; private set; }
+
+        public void OnWordFrequency(string word, double weight) => Word = (word, weight);
+        public void OnBigram(string previous, string next) => Bigram = (previous, next);
+        public void OnTrigram(string w1, string w2, string next) => Trigram = (w1, w2, next);
+    }
+
+    [Fact]
     public void RecordCommit_WritesTrigram_WhenTwoPreviousWords()
     {
         var store = new MemoryStore();

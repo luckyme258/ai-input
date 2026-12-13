@@ -14,13 +14,20 @@ namespace AiIme.Core.Learning;
 public sealed class HabitLearner
 {
     private readonly IUserProfileStore _store;
+    private readonly ILearnSink? _sink;
 
     /// <summary>手动纠正（选了非首项）时的额外权重。</summary>
     public double CorrectionWeight { get; init; } = 2.0;
 
-    public HabitLearner(IUserProfileStore store)
+    /// <param name="store">持久化存储，唯一的磁盘写者。</param>
+    /// <param name="sink">
+    /// 可选的内存快照同步方（Zig 引擎）。写盘成功后按同样的增量回调它，
+    /// 否则本次会话新学的词要重启才生效。
+    /// </param>
+    public HabitLearner(IUserProfileStore store, ILearnSink? sink = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
+        _sink = sink;
     }
 
     /// <summary>
@@ -35,16 +42,19 @@ public sealed class HabitLearner
 
         var weight = wasCorrection ? CorrectionWeight : 1.0;
         _store.AddWordFrequency(typed, weight);
+        _sink?.OnWordFrequency(typed, weight);
 
         var prev = context.PreviousWords;
         if (prev.Count >= 1)
         {
             _store.AddBigram(prev[^1], typed);
+            _sink?.OnBigram(prev[^1], typed);
         }
 
         if (prev.Count >= 2)
         {
             _store.AddTrigram(prev[^2], prev[^1], typed);
+            _sink?.OnTrigram(prev[^2], prev[^1], typed);
         }
     }
 

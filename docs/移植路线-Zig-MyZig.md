@@ -537,7 +537,7 @@ $ aiime rank dict.bin shijie profile.db 你好   # 带个人记忆 + 上文
 **这一层的目的只有一个**：让移植后的引擎第一次跑在真产品里。设计上有一条硬约束——
 **任何路径都不许把宿主进程带崩**。Zig 的 panic 在 ReleaseFast 下是 abort，等于 Chrome/Word 一起死。
 
-导出五个函数：
+导出八个函数（学习三兄弟见 §9.12）：
 
 | 函数 | 签名 | 说明 |
 |---|---|---|
@@ -546,14 +546,18 @@ $ aiime rank dict.bin shijie profile.db 你好   # 带个人记忆 + 上文
 | `ai_ime_close` | `(h) void` | |
 | `ai_ime_recall` | `(h, pinyin, prev, max) ?[*:0]u8` | 返回 JSON 数组，`prev` 用 `\|` 分隔上文词 |
 | `ai_ime_free` | `(s) void` | |
+| `ai_ime_learn` | `(h, word, delta) i32` | 词频 +delta，只改内存快照 |
+| `ai_ime_learn_bigram` | `(h, prev, next) i32` | |
+| `ai_ime_learn_trigram` | `(h, w1, w2, next) i32` | |
 
 往返格式：
 
 ```json
-[{"t":"你好","p":"ni hao","s":7.0725,"e":true}, …]
+[{"t":"你好","p":"ni hao","s":7.0725,"e":true,"b":0.0725}, …]
 ```
 
-`e` = 拼音完全匹配（对应 `Candidate.exact`），`s` = 最终分数。
+`e` = 拼音完全匹配（对应 `Candidate.exact`），`s` = 最终分数，`b` = 基础词频（让
+C# 的 `Candidate` 能保真还原，双跑对拍才比得动）。
 
 **四个工程决定**
 
@@ -637,7 +641,7 @@ Windows PowerShell 5.1 读 UTF-8 无 BOM 脚本会把中文和引号一起搞坏
 |---|---|
 | `Candidate` | 新增 `Exact` / `Initials` / `EntryIndex`，以及静态 `CompareKey`（四级全序） |
 | `TrieDictionary.Recall` | 召回后先算 exact、按 `CompareKey` 排、再截断 300；补 `EntryIndex`（= TSV 行号） |
-| `CandidateRanker.Rank` | `OrderByDescending(Score)` → `Sort(Score desc, 同分 `CompareKey`)` |
+| `CandidateRanker.Rank` | `OrderByDescending(Score)` → 先按分数降序、同分再走 `CompareKey` |
 
 **额外挖出一个真问题：两个词库的重复词条口径不一致。**
 
@@ -667,9 +671,47 @@ Zig 侧按 key + base 降序取第一条，于是"词频大的赢"。两边各�
 顺带补了 4 个单测守这条契约（重复词取高频、同分短词优先、同分精确匹配优先、召回结果满足全序），
 单测 **49/49 通过**；壳 Release 构建 0 警告。
 
-**已知限制（试打页阶段）**：Zig 侧在 `open` 时把 `profile.db` 读成内存快照，
-而学习写入仍在 C#（`SqliteProfileStore`）。所以**本次会话新学的词要重启才生效**。
-M3 接 TSF 前必须解决：要么 C 侧补 `ai_ime_learn`，要么定时重开句柄。
+**已知限制（试打页阶段，已在 §9.12 解决）**：Zig 侧在 `open` 时把 `profile.db` 读成内存快照，
+而学习写入仍在 C#（`SqliteProfileStore`）。所以那时**本次会话新学的词要重启才生效**。
+解决方式见下一节：C 侧补 `ai_ime_learn*`，由 C# 在写盘成功后同步内存快照。
+
+### 9.12 学习闭环：写盘仍归 C#，C 侧只收增量
+
+目标是把"新学的词要重启才生效"这条干掉，同时**不**在 C 侧实现 SQLite 写。理由：
+
+- 磁盘只能有一个写者。两个连接对同一页做 B-tree 修改，在没有 WAL、没有 `busy_timeout`
+  的情况下必然互相踩（这也是 §9.7 选"只读解析器"的同一个理由）；
+- `HabitLearner.Decay` 是对 `word_freq` 整体乘 0.95 的批量操作，那是 SQL 层面的事，
+  C 侧不该去模拟；
+- 学习本身还要区分"普通上屏 1.0 / 手动纠正 2.0"，这套语义已经在 C# 里了。
+
+所以约定是：**C# 写盘成功 → 把同一份增量告诉 C 侧 → C 侧只改内存快照**。
+进程重启时 C 侧再从盘上全量读一次，快照自然对齐。
+
+| 层 | 改动 |
+|---|---|
+| `profile.zig` | `bumpWord/bumpBigram/bumpTrigram`：存量项原地加，新项在 arena 里建（键要 dupe，不能指向调用方缓冲） |
+| `capi.zig` | 三个导出 `ai_ime_learn / ai_ime_learn_bigram / ai_ime_learn_trigram`，返回 1/0；ABI 升到 **1.2** |
+| `capi.zig` | 句柄里加 `std.Io.Mutex`，**召回与学习都串行化**——快照是可变哈希表，TSF 的调用线程不保证唯一，一边 rehash 一边读就是 use-after-free |
+| `ILearnSink`（新） | `HabitLearner` 的可选旁路：`OnWordFrequency / OnBigram / OnTrigram` |
+| `ZigEngine` / `ZigDictionary` | P/Invoke 三个新导出；`ZigDictionary` 实现 `ILearnSink` |
+| `EngineFactory` | Zig 模式 `new HabitLearner(store, dictionary)`，C# 模式不传 sink |
+
+**实测（`testdata/learn_smoke.ps1`，真 DLL + P/Invoke）**：
+
+```
+学之前 shijie → 世界 时节 世界观
+学之后 shijie → 世界杯 世界 时节        ← 同一次打开，没有重启
+✓ 词频学习同会话生效
+✓ ngram 学习进入打分（世界杯 score 41.2898 = 0.8383 + 2.0×20 + 1.5×log10(1+20) + …）
+✓ 无记忆库时返回 0 并留错误信息：没有个人记忆库（以纯词典模式打开）
+```
+
+注意第三条：**没有记忆库时"学习"要安静地失败**（返回 0 + `last_error`），
+而不是崩、也不该让调用方以为写成功了——纯词典模式（`profile_path` 传空）本来就是合法的用法。
+
+单测：Zig 18/18（新增 1 条 bump 用例）、C# 50/50（新增 1 条 sink 镜像用例），
+双跑对拍仍 12/12 一致。
 
 ## 附：一图流
 

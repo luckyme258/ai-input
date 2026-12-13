@@ -22,13 +22,17 @@ const engine = @import("engine");
 const gpa = std.heap.smp_allocator;
 
 /// 版本号：高位 major、低 16 位 build。C# 侧启动时比对，避免 dll 与壳错配。
-const abi_version: u32 = (1 << 16) | 1;
+/// 2：新增 ai_ime_learn / ai_ime_learn_bigram / ai_ime_learn_trigram。
+const abi_version: u32 = (1 << 16) | 2;
 
 const Handle = struct {
     threaded: std.Io.Threaded,
     io: std.Io,
     dict: *engine.Dict,
     prof: ?*engine.Profile,
+    /// 记忆快照是可变哈希表：召回在读、学习在写，TSF 的调用线程又不保证唯一，
+    /// 所以召回与学习都要串行化（无竞争时只是一次原子交换）。
+    mutex: std.Io.Mutex = .init,
 };
 
 // ---------------- 字符串工具 ----------------
@@ -158,6 +162,9 @@ pub export fn ai_ime_recall(
     defer arena.deinit();
     const a = arena.allocator();
 
+    hp.mutex.lockUncancelable(hp.io);
+    defer hp.mutex.unlock(hp.io);
+
     const cands = hp.dict.recall(a, q) catch |e| {
         setErr("召回失败：" ++ "{s}", .{@errorName(e)});
         return null;
@@ -197,6 +204,95 @@ pub export fn ai_ime_free(s: ?[*:0]u8) void {
     const base = @as([*]u8, @ptrCast(p)) - 8;
     const len = std.mem.readInt(u64, base[0..8], .little);
     gpa.free(base[0 .. 8 + len + 1]);
+}
+
+// ---------------- 学习回调 ----------------
+//
+// 约定：**磁盘只有 C# 一个写者**。C# 的 SqliteProfileStore 写完（含校正加权、
+// 定时 Decay），再把"这次加了什么"同步给这里，只更新内存快照。
+// 这样既不用在 C 侧实现 SQLite 写，也不会出现两个连接抢同一页的情况。
+//
+// 返回值：1 = 已更新；0 = 没有记忆库 / 参数非法（调用方不用重试，重启后会从盘上重读）。
+
+/// 词频 +delta。普通上屏 1.0，手动纠正 2.0（与 C# 的 CorrectionWeight 一致）。
+pub export fn ai_ime_learn(h: ?*anyopaque, word: ?[*:0]const u8, delta: f64) i32 {
+    clearErr();
+    const hp: *Handle = @ptrCast(@alignCast(h orelse {
+        setErr("句柄为空", .{});
+        return 0;
+    }));
+    const prof = hp.prof orelse {
+        setErr("没有个人记忆库（以纯词典模式打开）", .{});
+        return 0;
+    };
+    const w = std.mem.span(word orelse {
+        setErr("词为空", .{});
+        return 0;
+    });
+
+    hp.mutex.lockUncancelable(hp.io);
+    defer hp.mutex.unlock(hp.io);
+
+    return if (prof.bumpWord(w, delta)) 1 else 0;
+}
+
+pub export fn ai_ime_learn_bigram(h: ?*anyopaque, prev: ?[*:0]const u8, next: ?[*:0]const u8) i32 {
+    clearErr();
+    const hp: *Handle = @ptrCast(@alignCast(h orelse {
+        setErr("句柄为空", .{});
+        return 0;
+    }));
+    const prof = hp.prof orelse {
+        setErr("没有个人记忆库（以纯词典模式打开）", .{});
+        return 0;
+    };
+    const a = std.mem.span(prev orelse {
+        setErr("上文为空", .{});
+        return 0;
+    });
+    const b = std.mem.span(next orelse {
+        setErr("当前词为空", .{});
+        return 0;
+    });
+
+    hp.mutex.lockUncancelable(hp.io);
+    defer hp.mutex.unlock(hp.io);
+
+    return if (prof.bumpBigram(a, b)) 1 else 0;
+}
+
+pub export fn ai_ime_learn_trigram(
+    h: ?*anyopaque,
+    w1: ?[*:0]const u8,
+    w2: ?[*:0]const u8,
+    next: ?[*:0]const u8,
+) i32 {
+    clearErr();
+    const hp: *Handle = @ptrCast(@alignCast(h orelse {
+        setErr("句柄为空", .{});
+        return 0;
+    }));
+    const prof = hp.prof orelse {
+        setErr("没有个人记忆库（以纯词典模式打开）", .{});
+        return 0;
+    };
+    const a = std.mem.span(w1 orelse {
+        setErr("上上文为空", .{});
+        return 0;
+    });
+    const b = std.mem.span(w2 orelse {
+        setErr("上文为空", .{});
+        return 0;
+    });
+    const c = std.mem.span(next orelse {
+        setErr("当前词为空", .{});
+        return 0;
+    });
+
+    hp.mutex.lockUncancelable(hp.io);
+    defer hp.mutex.unlock(hp.io);
+
+    return if (prof.bumpTrigram(a, b, c)) 1 else 0;
 }
 
 /// 最近一次失败的原因（UTF-8，NUL 结尾，不需要释放）。成功调用会清空它。

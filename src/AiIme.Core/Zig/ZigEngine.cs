@@ -45,6 +45,25 @@ public sealed class ZigEngine : IDisposable
     private static extern void ai_ime_free(IntPtr s);
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ai_ime_learn(
+        IntPtr h,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string word,
+        double delta);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ai_ime_learn_bigram(
+        IntPtr h,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string prev,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string next);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ai_ime_learn_trigram(
+        IntPtr h,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string w1,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string w2,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string next);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr ai_ime_last_error();
 
     // ---------------- 公共 ----------------
@@ -109,6 +128,31 @@ public sealed class ZigEngine : IDisposable
         {
             ai_ime_free(p);
         }
+    }
+
+    // ---------------- 学习回调 ----------------
+    //
+    // 只在**写盘成功之后**调用：磁盘的唯一写者是 C# 的 SqliteProfileStore，
+    // 这里只把同一份增量同步进 C 侧内存快照，让本次会话就能感受到变化。
+    // 没有记忆库（纯词典模式）时 C 侧返回 0，这不是错误。
+
+    /// <summary>词频 +<paramref name="delta"/>。返回 false 表示内存快照没更新成功。</summary>
+    public bool LearnWord(string word, double delta)
+    {
+        ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+        return ai_ime_learn(_handle, word, delta) != 0;
+    }
+
+    public bool LearnBigram(string previous, string next)
+    {
+        ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+        return ai_ime_learn_bigram(_handle, previous, next) != 0;
+    }
+
+    public bool LearnTrigram(string w1, string w2, string next)
+    {
+        ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+        return ai_ime_learn_trigram(_handle, w1, w2, next) != 0;
     }
 
     public void Dispose()

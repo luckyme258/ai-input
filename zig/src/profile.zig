@@ -111,6 +111,57 @@ pub const Profile = struct {
         const k = joinKeyBuf(&buf, &.{ w1, w2, next }) orelse return 0;
         return self.trigram.get(k) orelse 0;
     }
+
+    // ---------------- 学习回调（只改内存） ----------------
+    //
+    // 为什么不是"C 侧直接写 SQLite"：
+    //   · 磁盘上只能有一个写者，否则两个连接对着同一页做 B-tree 修改，
+    //     没有 WAL、没有 busy_timeout 的情况下必然互相踩；
+    //   · C# 的 SqliteProfileStore 已经在写，还会带 Decay（整体乘 0.95）这类批量操作，
+    //     那是 C 侧根本不该管的事。
+    // 所以约定：C# 写盘成功后，把"这次加了什么"同步给 C 侧内存快照。
+    // 两边加的是同一份增量，快照就不会漂。进程重启时再从盘上全量读一次。
+
+    /// 词频 +delta（新词从 delta 开始）。返回 false 表示没有记忆库或分配失败。
+    pub fn bumpWord(self: *Profile, word: []const u8, delta: f64) bool {
+        if (word.len == 0) return false;
+        if (self.word_freq.getPtr(word)) |p| {
+            p.* += delta;
+            return true;
+        }
+
+        const a = self.arena.allocator();
+        const key = a.dupe(u8, word) catch return false;
+        self.word_freq.put(a, key, delta) catch return false;
+        return true;
+    }
+
+    /// bigram 计数 +1。
+    pub fn bumpBigram(self: *Profile, prev: []const u8, next: []const u8) bool {
+        return self.bumpNgram(&self.bigram, &.{ prev, next });
+    }
+
+    /// trigram 计数 +1。
+    pub fn bumpTrigram(self: *Profile, w1: []const u8, w2: []const u8, next: []const u8) bool {
+        return self.bumpNgram(&self.trigram, &.{ w1, w2, next });
+    }
+
+    fn bumpNgram(self: *Profile, m: *std.StringHashMapUnmanaged(u64), parts: []const []const u8) bool {
+        for (parts) |p| if (p.len == 0) return false;
+
+        var buf: [key_buf_len]u8 = undefined;
+        const k = joinKeyBuf(&buf, parts) orelse return false;
+
+        if (m.getPtr(k)) |p| {
+            p.* += 1;
+            return true;
+        }
+
+        const a = self.arena.allocator();
+        const key = a.dupe(u8, k) catch return false;
+        m.put(a, key, 1) catch return false;
+        return true;
+    }
 };
 
 const key_buf_len = 256;
@@ -169,6 +220,40 @@ fn testDbPath(io: std.Io) ?[]const u8 {
 
 fn dbAvailable(io: std.Io) bool {
     return testDbPath(io) != null;
+}
+
+test "学习回调：存量词加增量、新词建条目、ngram 累加" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    if (!dbAvailable(io)) return error.SkipZigTest;
+
+    const db_path = testDbPath(io) orelse return error.SkipZigTest;
+    const p = try Profile.load(testing.allocator, io, db_path);
+    defer {
+        p.deinit();
+        testing.allocator.destroy(p);
+    }
+
+    // 存量词：3.5 + 1.0
+    try testing.expect(p.bumpWord("你好", 1.0));
+    try testing.expectApproxEqAbs(@as(f64, 4.5), p.wordFreq("你好"), 1e-12);
+
+    // 纠正加权：+2.0
+    try testing.expect(p.bumpWord("你好", 2.0));
+    try testing.expectApproxEqAbs(@as(f64, 6.5), p.wordFreq("你好"), 1e-12);
+
+    // 新词：直接等于增量
+    try testing.expect(p.bumpWord("新时代", 1.0));
+    try testing.expectApproxEqAbs(@as(f64, 1.0), p.wordFreq("新时代"), 1e-12);
+
+    // ngram：存量 7 + 1；新组合从 1 起
+    try testing.expect(p.bumpBigram("你好", "世界"));
+    try testing.expectEqual(@as(u64, 8), p.bigramCount("你好", "世界"));
+    try testing.expect(p.bumpBigram("新时代", "开始"));
+    try testing.expectEqual(@as(u64, 1), p.bigramCount("新时代", "开始"));
+    try testing.expect(p.bumpTrigram("新时代", "开始", "了"));
+    try testing.expectEqual(@as(u64, 1), p.trigramCount("新时代", "开始", "了"));
 }
 
 test "从 profile.db 建内存快照并查询" {
