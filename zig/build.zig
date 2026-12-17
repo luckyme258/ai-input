@@ -54,4 +54,18 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "引擎 + C ABI 单元测试");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(capi_tests).step);
+
+    // --- A2 验收用例（P2 格图 + 束搜索）---
+    // 与 test 分开：P2 完成前 `zig build gate` 预期失败（当前 2 红 2 绿），
+    // 这样主测试保持全绿，验收判据又能被执行。
+    const gate_mod = b.createModule(.{
+        .root_source_file = b.path("src/a2_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    gate_mod.addImport("engine", engine_mod);
+
+    const gate_tests = b.addTest(.{ .root_module = gate_mod });
+    const gate_step = b.step("gate", "A2 验收用例（P2 未完成时预期红）");
+    gate_step.dependOn(&b.addRunArtifact(gate_tests).step);
 }
