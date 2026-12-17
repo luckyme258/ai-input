@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const eval = @import("eval.zig");
 
 const default_queries = [_][]const u8{
     "a",   "n",     "ni",   "nihao",   "nihaoma", "shijie",
@@ -33,6 +34,7 @@ const usage =
     \\  aiime recall <词典目录|tsv|bin> <拼音>        列出候选
     \\  aiime span   <词典目录|tsv|bin> <拼音>        单次召回的耗时拆解
     \\  aiime keys   <词典目录|tsv|bin>               逐字击键回放
+    \\  aiime eval   <词典> <语料.tsv> [候选上限]      离线评测（headless，只打数字）
     \\  aiime pack   <词典目录|tsv> <输出.bin>        预编译词典（绿色分发形态）
     \\  aiime profile <profile.db>                    读用户记忆库，打印规模/抽样/查询耗时
     \\  aiime dump   <profile.db> <表名>              按 rowid 顺序导出整表（对拍用）
@@ -65,6 +67,11 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "recall")) {
         if (argv.len < 4) return usageErr(io, "recall 需要词典路径与拼音");
         try runRecall(io, gpa, arena, argv[2], argv[3], w);
+    } else if (std.mem.eql(u8, cmd, "eval")) {
+        if (argv.len < 4) return usageErr(io, "eval 需要词典路径与语料 TSV");
+        var max_c: usize = 10;
+        if (argv.len >= 5) max_c = std.fmt.parseInt(usize, argv[4], 10) catch 10;
+        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, w);
     } else if (std.mem.eql(u8, cmd, "span")) {
         if (argv.len < 4) return usageErr(io, "span 需要词典路径与拼音");
         try runSpan(io, gpa, argv[2], argv[3], w);

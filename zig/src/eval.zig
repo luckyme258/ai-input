@@ -1,0 +1,227 @@
+//! 离线评测（headless）：喂输入串、比期望文本、打数字。
+//!
+//! 无界面、无按键模拟、不进任何宿主进程——引擎入口本来就是纯函数
+//! `recall(pinyin, prev, max)`，所以「机器替人敲」在这里退化成「读文件 + 调函数」。
+//!
+//! 语料 TSV（每行一条，`#` 开头为注释，四列，空列也要留 TAB）：
+//!   pinyin <TAB> expected <TAB> prev(用 | 分隔，可为空) <TAB> tag
+//!
+//! 用法：aiime eval <词典> <语料.tsv> [候选上限=10]
+
+const std = @import("std");
+const engine = @import("engine");
+
+/// 首选命中之外还要额外按几次才选到：候选格 6 个/屏，翻一页算一次。
+const per_screen: usize = 6;
+const max_miss_report: usize = 12;
+
+const Bucket = struct {
+    tag: []const u8,
+    total: usize = 0,
+    top1: usize = 0,
+    mrr: f64 = 0,
+    empty: usize = 0,
+    keys: usize = 0,
+    chars: usize = 0,
+};
+
+fn nowNs(io: std.Io) i96 {
+    return std.Io.Timestamp.now(io, .awake).nanoseconds;
+}
+
+fn msOf(ns: i96) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
+/// 插入排序：评测集规模在千级，避免依赖 std.sort 的版本差异。
+fn sortAsc(items: []f64) void {
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        const x = items[i];
+        var j = i;
+        while (j > 0 and items[j - 1] > x) : (j -= 1) items[j] = items[j - 1];
+        items[j] = x;
+    }
+}
+
+fn pct(part: usize, total: usize) f64 {
+    if (total == 0) return 0;
+    return @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(total)) * 100.0;
+}
+
+pub fn run(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    dict_path: []const u8,
+    corpus_path: []const u8,
+    max_c: usize,
+    w: *std.Io.Writer,
+) !void {
+    const t_load0 = nowNs(io);
+    const d = try engine.openDict(gpa, io, dict_path);
+    defer {
+        d.deinit();
+        gpa.destroy(d);
+    }
+    const load_ms = msOf(nowNs(io) - t_load0);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, corpus_path, arena, .limited(16 << 20));
+
+    var buckets: std.ArrayList(Bucket) = .empty;
+    defer buckets.deinit(gpa);
+
+    var lat: std.ArrayList(f64) = .empty;
+    defer lat.deinit(gpa);
+
+    var misses: std.ArrayList(u8) = .empty;
+    defer misses.deinit(gpa);
+
+    var total: usize = 0;
+    var top1: usize = 0;
+    var empty_n: usize = 0;
+    var mrr_sum: f64 = 0;
+    var keys_sum: usize = 0;
+    var chars_sum: usize = 0;
+    var miss_shown: usize = 0;
+
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+
+        var flds = std.mem.splitScalar(u8, line, '\t');
+        const py = std.mem.trim(u8, flds.next() orelse continue, " ");
+        const exp = std.mem.trim(u8, flds.next() orelse continue, " ");
+        if (py.len == 0 or exp.len == 0) continue;
+        const prev_raw = std.mem.trim(u8, flds.next() orelse "", " ");
+        const tag = blk: {
+            const t = std.mem.trim(u8, flds.next() orelse "", " ");
+            break :blk if (t.len == 0) "未标注" else t;
+        };
+
+        // 上文：`你好|世界` → 两个词
+        var prev_buf: [8][]const u8 = undefined;
+        var prev_n: usize = 0;
+        if (prev_raw.len != 0) {
+            var pit = std.mem.splitScalar(u8, prev_raw, '|');
+            while (pit.next()) |p| {
+                if (p.len == 0 or prev_n == prev_buf.len) continue;
+                prev_buf[prev_n] = p;
+                prev_n += 1;
+            }
+        }
+
+        var sa = std.heap.ArenaAllocator.init(gpa);
+        defer sa.deinit();
+        const scratch = sa.allocator();
+
+        const t0 = nowNs(io);
+        const cands = try d.recall(scratch, py);
+        var store = engine.Store{};
+        engine.rank.rank(cands, .{ .previous = prev_buf[0..prev_n] }, &store, .{});
+        const t1 = nowNs(io);
+        try lat.append(gpa, msOf(t1 - t0));
+
+        const n = @min(cands.len, max_c);
+        var hit_at: ?usize = null;
+        for (cands[0..n], 0..) |c, i| {
+            if (std.mem.eql(u8, c.text, exp)) {
+                hit_at = i;
+                break;
+            }
+        }
+
+        const chars = std.unicode.utf8CountCodepoints(exp) catch exp.len;
+        const sel: usize = if (hit_at) |i| (if (i == 0) 0 else i / per_screen + 1) else 0;
+        const keys: usize = py.len + sel;
+
+        total += 1;
+        chars_sum += chars;
+        if (cands.len == 0) empty_n += 1;
+        if (hit_at) |i| {
+            if (i == 0) top1 += 1;
+            mrr_sum += 1.0 / @as(f64, @floatFromInt(i + 1));
+            keys_sum += keys;
+        } else {
+            keys_sum += py.len + (n / per_screen + 1);
+            if (miss_shown < max_miss_report) {
+                miss_shown += 1;
+                var mbuf: [256]u8 = undefined;
+                const line_out = try std.fmt.bufPrint(&mbuf, "  x {s:<22} 期望「{s}」-> 实际「{s}」\n", .{
+                    py, exp, if (cands.len > 0) cands[0].text else "（空）",
+                });
+                try misses.appendSlice(gpa, line_out);
+            }
+        }
+
+        // 分标签聚合
+        var b: ?*Bucket = null;
+        for (buckets.items) |*x| {
+            if (std.mem.eql(u8, x.tag, tag)) {
+                b = x;
+                break;
+            }
+        }
+        if (b == null) {
+            try buckets.append(gpa, .{ .tag = tag });
+            b = &buckets.items[buckets.items.len - 1];
+        }
+        b.?.total += 1;
+        b.?.chars += chars;
+        if (cands.len == 0) b.?.empty += 1;
+        if (hit_at) |i| {
+            if (i == 0) b.?.top1 += 1;
+            b.?.mrr += 1.0 / @as(f64, @floatFromInt(i + 1));
+            b.?.keys += keys;
+        } else {
+            b.?.keys += py.len + (n / per_screen + 1);
+        }
+    }
+
+    if (total == 0) {
+        try w.print("语料里没有可用样本：{s}\n", .{corpus_path});
+        return;
+    }
+
+    sortAsc(lat.items);
+    const p50 = lat.items[lat.items.len / 2];
+    const p95 = lat.items[@min(lat.items.len - 1, (lat.items.len * 95) / 100)];
+
+    try w.print(
+        \\
+        \\== 评测 == {s}
+        \\词典 {d} 词条 / 加载 {d:.2} ms / 语料 {d} 条 / 候选上限 {d}
+        \\
+        \\top-1        {d:.1}%   ({d}/{d})
+        \\MRR@前{d}     {d:.4}
+        \\空候选       {d:.1}%   ({d}/{d})
+        \\按键/字      {d:.2}
+        \\P50 / P95    {d:.3} / {d:.3} ms  （单次召回+排序）
+        \\
+    , .{
+        corpus_path,
+        d.stats.entries,          load_ms,
+        total,                    max_c,
+        pct(top1, total),         top1, total,
+        max_c,                    mrr_sum / @as(f64, @floatFromInt(total)),
+        pct(empty_n, total),      empty_n, total,
+        @as(f64, @floatFromInt(keys_sum)) / @as(f64, @floatFromInt(@max(1, chars_sum))),
+        p50, p95,
+    });
+
+    try w.print("-- 分标签 --\n  {s:<8} {s:>5} {s:>8} {s:>9} {s:>7}\n", .{ "标签", "条数", "top-1", "MRR", "按键/字" });
+    for (buckets.items) |b| {
+        try w.print("  {s:<10} {d:>5} {d:>7.1}% {d:>9.4} {d:>7.2}\n", .{
+            b.tag,
+            b.total,
+            pct(b.top1, b.total),
+            b.mrr / @as(f64, @floatFromInt(b.total)),
+            @as(f64, @floatFromInt(b.keys)) / @as(f64, @floatFromInt(@max(1, b.chars))),
+        });
+    }
+
+    if (miss_shown > 0) {
+        try w.print("\n-- 前 {d} 条未命中 --\n{s}", .{ miss_shown, misses.items });
+    }
+}

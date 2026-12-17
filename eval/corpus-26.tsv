@@ -1,0 +1,129 @@
+# ai-input 离线评测语料（26 键全拼）
+# 四列：pinyin <TAB> expected <TAB> prev(用|分隔，可空) <TAB> tag
+# 说明：词级样本用来看"召回+排序";长句样本故意保留，用来量化"整句输入不支持"的缺口。
+# 这是 P1 的第一版基线语料，后续必须换成 deepkey 埋点反推的真实分布。
+
+# ---- 单字 ----
+wo	我		单字
+ni	你		单字
+de	的		单字
+shi	是		单字
+zai	在		单字
+bu	不		单字
+le	了		单字
+you	有		单字
+ren	人		单字
+shuo	说		单字
+
+# ---- 双字 ----
+nihao	你好		双字
+shijie	世界		双字
+ceshi	测试		双字
+jintian	今天		双字
+tianqi	天气		双字
+diannao	电脑		双字
+shouji	手机		双字
+jianpan	键盘		双字
+zhongwen	中文		双字
+yinyue	音乐		双字
+shipin	视频		双字
+weixin	微信		双字
+zhifu	支付		双字
+xiexie	谢谢		双字
+zhidao	知道		双字
+juede	觉得		双字
+keyi	可以		双字
+xuyao	需要		双字
+wenti	问题		双字
+gongzuo	工作		双字
+xuexi	学习		双字
+shijian	时间		双字
+mingtian	明天		双字
+zuotian	昨天		双字
+pengyou	朋友		双字
+chifan	吃饭		双字
+shuijiao	睡觉		双字
+huiyi	会议		双字
+wendang	文档		双字
+banben	版本		双字
+bianyi	编译		双字
+xingneng	性能		双字
+neicun	内存		双字
+yinqing	引擎		双字
+cidian	词典		双字
+houxuan	候选		双字
+paixu	排序		双字
+pinyin	拼音		双字
+xianzai	现在		双字
+xiansheng	先生		双字
+danshi	但是		双字
+suoyi	所以		双字
+yinwei	因为		双字
+ruguo	如果		双字
+zhende	真的		双字
+feichang	非常		双字
+yijing	已经		双字
+haishi	还是		双字
+keshi	可是		双字
+ziji	自己		双字
+
+# ---- 三字 / 四字 ----
+shurufa	输入法		三字
+duibuqi	对不起		三字
+meiguanxi	没关系		三字
+weishenme	为什么		三字
+zenmeyang	怎么样		三字
+shenmeshihou	什么时候		三字
+jisuanji	计算机		三字
+shoujihao	手机号		三字
+dianhuahao	电话号		三字
+yizhidao	一直到		四字
+meiyoubanfa	没有办法		四字
+
+# ---- 专名 ----
+beijing	北京		专名
+shanghai	上海		专名
+guangzhou	广州		专名
+shenzhen	深圳		专名
+hangzhou	杭州		专名
+zhongguo	中国		专名
+meiguo	美国		专名
+riben	日本		专名
+henan	河南		专名
+xingtai	邢台		专名
+
+# ---- 歧义（贪心切分的靶子）----
+xian	西安		歧义
+xian	先		歧义
+fangan	方案		歧义
+tian	天		歧义
+tian	田		歧义
+
+# ---- 简拼 ----
+nh	你好		简拼
+sj	世界		简拼
+cs	测试		简拼
+jt	今天		简拼
+tq	天气		简拼
+srf	输入法		简拼
+py	拼音		简拼
+jsj	计算机		简拼
+dn	电脑		简拼
+sj2	手机		简拼
+
+# ---- 带上下文（prev 列生效）----
+shijie	世界	你好	上下文
+tianqi	天气	今天	上下文
+diannao	电脑	用	上下文
+shurufa	输入法	这个	上下文
+yinqing	引擎	输入法	上下文
+
+# ---- 长句（故意保留：量化"整句不支持"）----
+jintiantianqizenmeyang	今天天气怎么样		长句
+woxiangqubeijing	我想去北京		长句
+zhegeshoujizhendehenhao	这个手机真的很好		长句
+mingtianwomenyiqiqu	明天我们一起去		长句
+nizaiganmeshenme	你在干什么呢		长句
+zhegedongxiduoqianshaoqian	这个东西多少钱		长句
+wojuedezhegefanganbukeyi	我觉得这个方案不可以		长句
+qingbangwokanyixia	请帮我看一下		长句
