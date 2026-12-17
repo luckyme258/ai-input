@@ -34,6 +34,7 @@ const usage =
     \\  aiime recall <词典目录|tsv|bin> <拼音>        列出候选
     \\  aiime span   <词典目录|tsv|bin> <拼音>        单次召回的耗时拆解
     \\  aiime segs   <词典目录|tsv|bin> <拼音>        列出全部切法（诊断贪心 vs 多切）
+    \\  aiime reach  <词典> <最小音节> <最大音节> [抽样数]  从词典反查可达率（自证式召回测试）
     \\  aiime keys   <词典目录|tsv|bin>               逐字击键回放
     \\  aiime eval   <词典> <语料.tsv> [候选上限]      离线评测（headless，只打数字）
     \\  aiime pack   <词典目录|tsv> <输出.bin>        预编译词典（绿色分发形态）
@@ -78,6 +79,13 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "span")) {
         if (argv.len < 4) return usageErr(io, "span 需要词典路径与拼音");
         try runSpan(io, gpa, argv[2], argv[3], w);
+    } else if (std.mem.eql(u8, cmd, "reach")) {
+        if (argv.len < 5) return usageErr(io, "reach 需要 词典 / 最小音节 / 最大音节 [抽样数]");
+        const lo = std.fmt.parseInt(usize, argv[3], 10) catch return usageErr(io, "最小音节不是数字");
+        const hi = std.fmt.parseInt(usize, argv[4], 10) catch return usageErr(io, "最大音节不是数字");
+        var samples: usize = 200;
+        if (argv.len >= 6) samples = std.fmt.parseInt(usize, argv[5], 10) catch 200;
+        try runReach(io, gpa, arena, argv[2], lo, hi, samples, w);
     } else if (std.mem.eql(u8, cmd, "segs")) {
         if (argv.len < 4) return usageErr(io, "segs 需要词典路径与拼音");
         try runSegs(io, gpa, argv[2], argv[3], w);
@@ -403,6 +411,131 @@ fn runSegs(
         for (key) |ch| try w.writeByte(if (ch == 0) '|' else ch);
         try w.print("」命中键条数 {d}\n", .{d.rangeOf(key)});
     }
+}
+
+fn countSyllables(pinyin: []const u8) usize {
+    var it = std.mem.tokenizeScalar(u8, pinyin, ' ');
+    var n: usize = 0;
+    while (it.next()) |_| n += 1;
+    return n;
+}
+
+/// "ni hao" → "nihao"；超长返回 null。
+fn concatPinyin(pinyin: []const u8, buf: []u8) ?[]const u8 {
+    var w: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, pinyin, ' ');
+    while (it.next()) |tok| {
+        if (w + tok.len > buf.len) return null;
+        @memcpy(buf[w .. w + tok.len], tok);
+        w += tok.len;
+    }
+    return buf[0..w];
+}
+
+/// 自证式召回测试：从词典里按音节数抽样，把词条的拼音拼成一串喂给 recall，
+/// 看这个词条自己能不能被找回来（可达率 / top-1 / top-10）。
+/// 这是 WO-03 的判据来源：不靠人手编语料，直接问词典自己。
+fn runReach(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    lo: usize,
+    hi: usize,
+    max_samples: usize,
+    w: *std.Io.Writer,
+) !void {
+    const d = try loadDict(io, gpa, path);
+    defer {
+        d.deinit();
+        gpa.destroy(d);
+    }
+
+    const total_entries = d.entries.len;
+    var total_seen: usize = 0;
+    var total_reach: usize = 0;
+
+    var syl_cnt: usize = lo;
+    while (syl_cnt <= hi) : (syl_cnt += 1) {
+        var total: usize = 0;
+        for (d.entries) |e| {
+            if (countSyllables(e.pinyin) == syl_cnt) total += 1;
+        }
+        if (total == 0) {
+            try w.print("{d} 音节：词典里没有此类词条\n", .{syl_cnt});
+            continue;
+        }
+
+        const step = @max(@as(usize, 1), total / @max(@as(usize, 1), max_samples));
+        var seen: usize = 0;
+        var reach: usize = 0;
+        var top1: usize = 0;
+        var top10: usize = 0;
+        var nth: usize = 0;
+        var miss1: []const u8 = "";
+        var miss2: []const u8 = "";
+        var miss3: []const u8 = "";
+        var miss_n: usize = 0;
+
+        for (d.entries) |e| {
+            if (countSyllables(e.pinyin) != syl_cnt) continue;
+            nth += 1;
+            if (nth % step != 0) continue;
+            if (seen == max_samples) break;
+            seen += 1;
+
+            var qbuf: [128]u8 = undefined;
+            const q = concatPinyin(e.pinyin, &qbuf) orelse continue;
+            if (q.len == 0) continue;
+
+            const cands = d.recall(arena, q) catch continue;
+            var pos: usize = 0;
+            for (cands, 0..) |c, i| {
+                if (std.mem.eql(u8, c.text, e.word)) {
+                    pos = i + 1;
+                    break;
+                }
+            }
+            if (pos > 0) {
+                reach += 1;
+                if (pos == 1) top1 += 1;
+                if (pos <= 10) top10 += 1;
+            } else if (miss_n == 0) {
+                miss1 = e.word;
+                miss_n = 1;
+            } else if (miss_n == 1) {
+                miss2 = e.word;
+                miss_n = 2;
+            } else if (miss_n == 2) {
+                miss3 = e.word;
+                miss_n = 3;
+            }
+        }
+
+        const pf = struct {
+            fn pct(a: usize, b: usize) f64 {
+                if (b == 0) return 0;
+                return @as(f64, @floatFromInt(a)) * 100.0 / @as(f64, @floatFromInt(b));
+            }
+        };
+        try w.print("{d} 音节：词条 {d}｜抽样 {d}｜可达 {d} ({d:.1}%)｜top-1 {d} ({d:.1}%)｜top-10 {d} ({d:.1}%)\n", .{
+            syl_cnt, total, seen, reach, pf.pct(reach, seen), top1, pf.pct(top1, seen), top10, pf.pct(top10, seen),
+        });
+        if (miss_n > 0) {
+            try w.print("    未命中示例：{s}", .{miss1});
+            if (miss_n > 1) try w.print("、{s}", .{miss2});
+            if (miss_n > 2) try w.print("、{s}", .{miss3});
+            try w.writeAll("\n");
+        }
+        total_seen += seen;
+        total_reach += reach;
+    }
+
+    try w.print("合计：抽样 {d}，可达 {d}（{d:.1}%）\n", .{
+        total_seen, total_reach,
+        if (total_seen == 0) @as(f64, 0) else @as(f64, @floatFromInt(total_reach)) * 100.0 / @as(f64, @floatFromInt(total_seen)),
+    });
+    _ = total_entries;
 }
 
 fn runRecall(
