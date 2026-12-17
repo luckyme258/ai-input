@@ -177,7 +177,9 @@ pub const Dict = struct {
             try files.append(a, path);
         }
 
-        self.entries = entries.items;
+        // 去重必须在建索引之前：同一个 (词, 拼音) 只留一条，否则 11,206 行重复会
+        // 变成两份键、两份热表条目，白占内存还会让同词在召回里互相挤。
+        self.entries = try dedupEntries(a, entries.items);
 
         const parse_ms = msSince(t_mark, std.Io.Timestamp.now(io, .awake).nanoseconds);
         t_mark = std.Io.Timestamp.now(io, .awake).nanoseconds;
@@ -933,10 +935,60 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Dict {
     return Dict.load(gpa, io, path);
 }
 
+/// 原地去重：同一个 (词, 拼音) 只保留**先出现的那一条**（保序，下标相对关系不变），
+/// 词频取两者最大值。同一个词的不同读音（多音字）不算重复，各留一条。
+///
+/// 背景：`common-mit.tsv`（jieba）与 `hsk-basic.tsv`（HSK）有 11,206 行重叠，
+/// 89,582 行里只有 78,376 个唯一 (词,拼音)。不合并就等于同一把键存了两份。
+fn dedupEntries(a: std.mem.Allocator, entries: []Entry) ![]Entry {
+    if (entries.len == 0) return entries;
+
+    var tmp = std.heap.ArenaAllocator.init(a);
+    defer tmp.deinit();
+    const ta = tmp.allocator();
+
+    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    try seen.ensureTotalCapacity(ta, @intCast(entries.len));
+
+    var n: usize = 0;
+    for (entries) |e| {
+        const key = try ta.alloc(u8, e.word.len + 1 + e.pinyin.len);
+        @memcpy(key[0..e.word.len], e.word);
+        key[e.word.len] = 0xFF; // 词里不会有 0xFF，做分隔符安全
+        @memcpy(key[e.word.len + 1 ..], e.pinyin);
+
+        if (seen.get(key)) |at| {
+            if (e.base > entries[at].base) entries[at].base = e.base;
+            continue;
+        }
+        try seen.put(ta, key, n);
+        entries[n] = e;
+        n += 1;
+    }
+    return entries[0..n];
+}
+
 // ---------------- tests ----------------
 
 fn writeTempTsv(dir: std.testing.TmpDir, io: std.Io, name: []const u8, body: []const u8) !void {
     try dir.dir.writeFile(io, .{ .sub_path = name, .data = body });
+}
+
+test "去重：同 (词,拼音) 只留一条，词频取最大，多音字不合并" {
+    var tab = [_]Entry{
+        .{ .word = "你好", .pinyin = "ni hao", .initials = "nh", .base = 0.5 },
+        .{ .word = "了", .pinyin = "le", .initials = "l", .base = 1.0 },
+        .{ .word = "你好", .pinyin = "ni hao", .initials = "nh", .base = 0.8 }, // 重复，词频更高
+        .{ .word = "了", .pinyin = "liao", .initials = "l", .base = 0.2 }, // 多音字，保留
+        .{ .word = "你好", .pinyin = "ni hao", .initials = "nh", .base = 0.3 }, // 重复，词频更低
+    };
+    const out = try dedupEntries(std.testing.allocator, &tab);
+    try std.testing.expectEqual(@as(usize, 3), out.len);
+    try std.testing.expectEqualStrings("你好", out[0].word);
+    try std.testing.expectEqual(@as(f64, 0.8), out[0].base);
+    try std.testing.expectEqualStrings("了", out[1].word);
+    try std.testing.expectEqualStrings("le", out[1].pinyin);
+    try std.testing.expectEqualStrings("liao", out[2].pinyin);
 }
 
 test "加载 + 全拼召回 + 首字母兜底" {
