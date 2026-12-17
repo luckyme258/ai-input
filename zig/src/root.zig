@@ -8,6 +8,7 @@ pub const rank = @import("rank.zig");
 pub const sqlite_ro = @import("sqlite_ro.zig");
 /// 用户记忆的内存快照（word_freq / bigram / trigram）
 pub const profile = @import("profile.zig");
+pub const learn = @import("learn.zig");
 
 pub const Candidate = model.Candidate;
 pub const InputContext = model.InputContext;

@@ -16,7 +16,7 @@ const default_queries = [_][]const u8{
 };
 
 fn nowNs(io: std.Io) i96 {
-    return std.Io.Timestamp.now(io, .awake).nanoseconds;
+    return std.Io.Timestamp.now(io, .real).nanoseconds;
 }
 
 fn ms(ns: i96) f64 {
@@ -105,6 +105,12 @@ pub fn main(init: std.process.Init) !void {
         if (argv.len < 4) return usageErr(io, "rank 需要词典路径与拼音");
         const db_path: ?[]const u8 = if (argv.len >= 5) argv[4] else null;
         try runRank(io, gpa, arena, argv[2], argv[3], db_path, argv[5..], w);
+    } else if (std.mem.eql(u8, cmd, "learn")) {
+        if (argv.len < 4) return usageErr(io, "learn 需要 学习目录 / 词 / 拼音 [上文词]");
+        try runLearn(io, arena, argv[2], argv[3], if (argv.len >= 5) argv[4] else "", if (argv.len >= 6) argv[5] else "", w);
+    } else if (std.mem.eql(u8, cmd, "lstat")) {
+        if (argv.len < 3) return usageErr(io, "lstat 需要学习目录 [now_ts]");
+        try runLStat(io, gpa, argv[2], if (argv.len >= 4) argv[3] else null, w);
     } else {
         try w.writeAll(usage);
     }
@@ -378,6 +384,56 @@ fn runPack(
 }
 
 /// 诊断：把某条拼音的全部切法打出来（看贪心到底切到哪、备用切法有没有生成）。
+
+/// `learn`：追加一条学习事件（上屏）。ts 取当前秒，seq 取当前毫秒（同机唯一）。
+fn runLearn(io: std.Io, arena: std.mem.Allocator, dir_path: []const u8, word_in: []const u8, py: []const u8, prev: []const u8, w: *std.Io.Writer) !void {
+    const word = word_in;
+    const now_ms = @divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms);
+    const ev = engine.learn.Event{
+        .ts = @intCast(@divFloor(now_ms, 1000)),
+        .dev = "cli",
+        .seq = @intCast(@max(@as(i128, 1), now_ms)),
+        .word = word,
+        .py = py,
+        .prev = prev,
+        .act = "pick",
+        .rank = 0,
+        .keys = @intCast(py.len),
+    };
+    try engine.learn.append(io, arena, dir_path, ev);
+    try w.print("已追加：ts={d} dev=cli seq={d} word={s} py={s} prev={s}\n", .{ ev.ts, ev.seq, word, py, prev });
+}
+
+/// `lstat`：重放目录下所有分片，按半衰期算权重并打印前 10。
+fn runLStat(io: std.Io, gpa: std.mem.Allocator, dir_path: []const u8, now_arg: ?[]const u8, w: *std.Io.Writer) !void {
+    const now: i64 = if (now_arg) |s|
+        (std.fmt.parseInt(i64, s, 10) catch 0)
+    else
+        @intCast(@divFloor(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms), 1000));
+
+    var st = try engine.learn.replay(gpa, io, dir_path, now, engine.learn.default_half_life_days);
+    defer st.deinit();
+
+    try w.print("事件 {d}｜去重 {d}｜坏行 {d}｜词 {d}｜字节 {d}｜now={d}\n", .{
+        st.events, st.dups, st.bad_lines, st.count(), st.bytes, now,
+    });
+
+    const Item = struct { word: []const u8, w: f64 };
+    var list: std.ArrayListUnmanaged(Item) = .empty;
+    defer list.deinit(gpa);
+    var it = st.word_w.iterator();
+    while (it.next()) |e| try list.append(gpa, .{ .word = e.key_ptr.*, .w = e.value_ptr.* });
+    std.mem.sortUnstable(Item, list.items, {}, struct {
+        fn lt(_: void, x: Item, y: Item) bool {
+            if (x.w != y.w) return x.w > y.w;
+            return std.mem.lessThan(u8, x.word, y.word);
+        }
+    }.lt);
+    const show = @min(@as(usize, 10), list.items.len);
+    for (list.items[0..show], 1..) |x, i| {
+        try w.print("{d}. {s}  w={d:.4}\n", .{ i, x.word, x.w });
+    }
+}
 fn runSegs(
     io: std.Io,
     gpa: std.mem.Allocator,
