@@ -31,4 +31,4 @@
 
 - **可直接与 AGPL-3.0 组合**：MIT、BSD-2/3-Clause、Apache-2.0、LGPL-3.0、GPL-3.0。
 - **数据 copyleft 与代码 copyleft 分开算**：CC BY-SA 仅约束衍生数据，不传染代码。
-- 每个分发副本须附带本文件与各上游 LICENSE 原文（见 `data/third_party/`）。
+- 每个分发副本须附带本文件与各上游 LICENSE 原文：词典的三份 MIT 原文在 `data/dict/LICENSE.*.txt`（`data/third_party/` 只放放置说明，不放原文）；程序本体 AGPL 全文见根目录 `LICENSE`。
