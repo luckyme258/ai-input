@@ -105,6 +105,9 @@ pub fn main(init: std.process.Init) !void {
         if (argv.len < 4) return usageErr(io, "rank 需要词典路径与拼音");
         const db_path: ?[]const u8 = if (argv.len >= 5) argv[4] else null;
         try runRank(io, gpa, arena, argv[2], argv[3], db_path, argv[5..], w);
+    } else if (std.mem.eql(u8, cmd, "rerank")) {
+        if (argv.len < 5) return usageErr(io, "rerank 需要 词典 / 拼音 / 学习目录 [上文词]");
+        try runRerank(io, gpa, arena, argv[2], argv[3], argv[4], if (argv.len >= 6) argv[5] else "", w);
     } else if (std.mem.eql(u8, cmd, "learn")) {
         if (argv.len < 4) return usageErr(io, "learn 需要 学习目录 / 词 / 拼音 [上文词]");
         try runLearn(io, arena, argv[2], argv[3], if (argv.len >= 5) argv[4] else "", if (argv.len >= 6) argv[5] else "", w);
@@ -386,6 +389,38 @@ fn runPack(
 /// 诊断：把某条拼音的全部切法打出来（看贪心到底切到哪、备用切法有没有生成）。
 
 /// `learn`：追加一条学习事件（上屏）。ts 取当前秒，seq 取当前毫秒（同机唯一）。
+/// `rerank`：带学习层权重召回一次，验证「用户选过的词会不会上浮」。
+fn runRerank(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, dict_path: []const u8, py: []const u8, study_dir: []const u8, prev: []const u8, w: *std.Io.Writer) !void {
+    var d = try engine.openDict(gpa, io, dict_path);
+    defer d.deinit();
+
+    const now: i64 = @intCast(@divFloor(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms), 1000));
+    var st = try engine.learn.replay(gpa, io, study_dir, now, engine.learn.default_half_life_days);
+    defer st.deinit();
+
+    var store = engine.Store{ .learn = &st };
+    var cands = try d.recall(arena, py);
+    var prevs: [1][]const u8 = undefined;
+    var ctx: engine.InputContext = .{};
+    if (prev.len > 0) {
+        prevs[0] = prev;
+        ctx = .{ .previous = prevs[0..1] };
+    }
+    engine.rank.rank(cands, ctx, &store, .{});
+
+    try w.print("学习层：事件 {d}｜词 {d}｜now={d}\n", .{ st.events, st.count(), now });
+    if (prev.len > 0) try w.print("上文：{s}\n", .{prev});
+    const show = @min(@as(usize, 10), cands.len);
+    for (cands[0..show], 1..) |c, i| {
+        const lw = st.weight(c.text);
+        if (lw > 0) {
+            try w.print("{d}. {s}  {s}  score={d:.4}  学习w={d:.3}\n", .{ i, c.text, c.pinyin, c.score, lw });
+        } else {
+            try w.print("{d}. {s}  {s}  score={d:.4}\n", .{ i, c.text, c.pinyin, c.score });
+        }
+    }
+}
+
 fn runLearn(io: std.Io, arena: std.mem.Allocator, dir_path: []const u8, word_in: []const u8, py: []const u8, prev: []const u8, w: *std.Io.Writer) !void {
     const word = word_in;
     const now_ms = @divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms);

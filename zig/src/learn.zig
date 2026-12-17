@@ -224,7 +224,7 @@ const testing = std.testing;
 test "shardName：ts 按 UTC 天分片" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("study-19700101.tsv", try shardName(&buf, 0));
-    try testing.expectEqualStrings("study-20261218.tsv", try shardName(&buf, 1797465600));
+    try testing.expectEqualStrings("study-20261217.tsv", try shardName(&buf, 1797465600));
 }
 
 test "append + replay：半衰期正确，同一时间戳两次一致" {
@@ -235,7 +235,7 @@ test "append + replay：半衰期正确，同一时间戳两次一致" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const dir_path = try tmp.dir.realpathAlloc(a, ".");
+    const dir_path = tmp.sub_path[0..];
 
     const now: i64 = 1797465600; // 2026-12-18
     const day: i64 = 86400;
@@ -264,7 +264,7 @@ test "replay：同一 (dev,seq) 重复行只算一次" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const dir_path = try tmp.dir.realpathAlloc(a, ".");
+    const dir_path = tmp.sub_path[0..];
 
     const now: i64 = 1797465600;
     try append(io, a, dir_path, .{ .ts = now, .dev = "pc", .seq = 7, .word = "测试", .py = "ce shi" });
@@ -285,17 +285,19 @@ test "replay：缺换行的最后一行仍可加载，坏行跳过不崩" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const dir_path = try tmp.dir.realpathAlloc(a, ".");
+    const dir_path = tmp.sub_path[0..];
 
     const now: i64 = 1797465600;
     try append(io, a, dir_path, .{ .ts = now, .dev = "pc", .seq = 1, .word = "电脑", .py = "dian nao" });
 
     // 手工截断：把文件最后一行改掉、并塞一条坏行
-    const name = "study-20261218.tsv";
+    var nm: [64]u8 = undefined;
+    const name = try shardName(&nm, now);
     const body = "ts\tdev\tseq\tword\tpy\tprev\tact\trank\tkeys\n" ++
         "1797465600\tpc\t1\t电脑\tdian nao\t\t\t0\t0\n" ++
         "1797465600\tpc\t2\t手机\tshou ji\t\t\t0\t0"; // 没有换行
-    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = body });
+    const full = try std.fs.path.join(a, &.{ dir_path, name });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full, .data = body });
 
     var s = try replay(testing.allocator, io, dir_path, now, 30.0);
     defer s.deinit();
