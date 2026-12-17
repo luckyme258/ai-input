@@ -33,6 +33,7 @@ const usage =
     \\  aiime bench  <词典目录|tsv|bin> [迭代次数]   加载耗时 + 召回/排序耗时
     \\  aiime recall <词典目录|tsv|bin> <拼音>        列出候选
     \\  aiime span   <词典目录|tsv|bin> <拼音>        单次召回的耗时拆解
+    \\  aiime segs   <词典目录|tsv|bin> <拼音>        列出全部切法（诊断贪心 vs 多切）
     \\  aiime keys   <词典目录|tsv|bin>               逐字击键回放
     \\  aiime eval   <词典> <语料.tsv> [候选上限]      离线评测（headless，只打数字）
     \\  aiime pack   <词典目录|tsv> <输出.bin>        预编译词典（绿色分发形态）
@@ -66,7 +67,9 @@ pub fn main(init: std.process.Init) !void {
         try runBench(io, gpa, arena, argv[2], iters, w);
     } else if (std.mem.eql(u8, cmd, "recall")) {
         if (argv.len < 4) return usageErr(io, "recall 需要词典路径与拼音");
-        try runRecall(io, gpa, arena, argv[2], argv[3], w);
+        var show: usize = 20;
+        if (argv.len >= 5) show = std.fmt.parseInt(usize, argv[4], 10) catch 20;
+        try runRecall(io, gpa, arena, argv[2], argv[3], show, w);
     } else if (std.mem.eql(u8, cmd, "eval")) {
         if (argv.len < 4) return usageErr(io, "eval 需要词典路径与语料 TSV");
         var max_c: usize = 10;
@@ -75,6 +78,9 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "span")) {
         if (argv.len < 4) return usageErr(io, "span 需要词典路径与拼音");
         try runSpan(io, gpa, argv[2], argv[3], w);
+    } else if (std.mem.eql(u8, cmd, "segs")) {
+        if (argv.len < 4) return usageErr(io, "segs 需要词典路径与拼音");
+        try runSegs(io, gpa, argv[2], argv[3], w);
     } else if (std.mem.eql(u8, cmd, "keys")) {
         if (argv.len < 3) return usageErr(io, "keys 需要词典路径");
         try runKeys(io, gpa, arena, argv[2], w);
@@ -363,12 +369,49 @@ fn runPack(
     if (mismatched != 0) return error.PackVerifyFailed;
 }
 
+/// 诊断：把某条拼音的全部切法打出来（看贪心到底切到哪、备用切法有没有生成）。
+fn runSegs(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    query: []const u8,
+    w: *std.Io.Writer,
+) !void {
+    const d = try loadDict(io, gpa, path);
+    defer {
+        d.deinit();
+        gpa.destroy(d);
+    }
+
+    var buf: [128]u8 = undefined;
+    const n_in = @min(query.len, buf.len);
+    for (query[0..n_in], 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+
+    var segs: engine.segment.Segs = .{};
+    const n = engine.segment.segmentations(buf[0..n_in], d.syllables(), &segs);
+    try w.print("「{s}」切法 {d} 条（上限 {d}）：\n", .{ buf[0..n_in], n, engine.segment.max_segs });
+    var i: usize = 0;
+    while (i < segs.n) : (i += 1) {
+        try w.print("  [{d}] ", .{i});
+        for (segs.tokens(i), 0..) |t, k| {
+            if (k > 0) try w.writeAll("|");
+            try w.writeAll(t);
+        }
+        var kb: [160]u8 = undefined;
+        const key = engine.segment.joinKey(segs.tokens(i), &kb) orelse "";
+        try w.writeAll("   键「");
+        for (key) |ch| try w.writeByte(if (ch == 0) '|' else ch);
+        try w.print("」命中键条数 {d}\n", .{d.rangeOf(key)});
+    }
+}
+
 fn runRecall(
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     path: []const u8,
     query: []const u8,
+    show: usize,
     w: *std.Io.Writer,
 ) !void {
     const d = try loadDict(io, gpa, path);
@@ -382,7 +425,7 @@ fn runRecall(
     engine.rank.rank(cands, .{}, &store, .{});
 
     try w.print("查询「{s}」命中 {d} 条\n", .{ query, cands.len });
-    const n = @min(cands.len, 20);
+    const n = @min(cands.len, show);
     for (cands[0..n], 0..) |c, i| {
         try w.print("{d:>3}. {s:<12} {s:<20} base={d:.4} score={d:.4}\n", .{
             i + 1, c.text, c.pinyin, c.base_freq, c.score,

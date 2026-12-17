@@ -255,42 +255,93 @@ pub const Dict = struct {
         const norm = normalizeQuery(prefix_raw, &norm_buf) orelse return &.{};
         if (norm.len == 0) return &.{};
 
-        var tokens: [64][]const u8 = undefined;
-        const ntok = seg.segment(norm, self.syllables(), &tokens);
-        if (ntok == 0) return &.{};
+        // WO-01：一条路 → 最多 8 条路。第 0 条与老的贪心切法逐字节一致。
+        var segs: seg.Segs = .{};
+        if (seg.segmentations(norm, self.syllables(), &segs) == 0) return &.{};
 
         var key_buf: [160]u8 = undefined;
-        const key = seg.joinKey(tokens[0..ntok], &key_buf) orelse return &.{};
+        var ext_buf: [162]u8 = undefined;
+        var acc: [max_recall]model.Candidate = undefined;
 
-        var buf: [max_recall]model.Candidate = undefined;
-
-        // 热门前缀表命中（整串输入等于某个前缀键），直接给排好的 300 条。
-        if (self.lookupHot(key, &buf)) |hn| return try alloc.dupe(model.Candidate, buf[0..hn]);
+        // 热门前缀表：整串输入等于某个「区间 >300」的前缀键时，表里有排好的 top-300。
+        // 只有单切法能直接返回；多切法时它只顶 seg0 的配额，其余切法照样要并进来
+        // —— 否则 `xian` 会被 hot 表一路填满 300 条单音节，`西安` 永远挤不进来（WO-01 实测踩到）。
+        var hot_n: usize = 0;
+        if (seg.joinKey(segs.tokens(0), &key_buf)) |main_key| {
+            if (self.lookupHot(main_key, &acc)) |hn| {
+                if (segs.n == 1) return try alloc.dupe(model.Candidate, acc[0..hn]);
+                hot_n = hn;
+            }
+        }
 
         // 区间上界：key + 0xFF。键字节集里没有 0xFF，所以「以 key 开头」⇔「key <= k < key@0xFF」。
         // 这样热循环里只比 pfx/base，不再逐条解引用 key 字节（单字母前缀能省掉上万次随机读）。
-        var ext_buf: [162]u8 = undefined;
-        @memcpy(ext_buf[0..key.len], key);
-        ext_buf[key.len] = 0xFF;
-        const ext = ext_buf[0 .. key.len + 1];
-
-        // 去重集合：只在「被接受」的候选上用，量 ≤300 条（容量 512），
-        // 用固定 64 KB 栈缓冲，避免每次召回都 malloc。
+        //
+        // 去重集合：只在「被接受」的候选上用，量小，用固定 64 KB 栈缓冲避免每次召回都 malloc。
+        // `seen` 按词去重、每条切法内部用；`uniq` 按词条下标去重、跨切法累计。
         var seen_buf: [64 * 1024]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&seen_buf);
         var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var uniq: std.AutoHashMapUnmanaged(u32, void) = .empty;
 
-        var n = self.collectTopK(self.full, key, ext, &buf, &seen, fba.allocator());
+        var tmp: [max_recall]model.Candidate = undefined;
 
-        // B-1：全拼 0 命中才走首字母兜底。
-        if (n == 0) {
+        // 每条切法只准占「配额」条。原因：`xian` 这类输入，单切法一路就能刷满 300 条单音节，
+        // 把 `西安` 挤到 300 名之外 —— 单纯全局 top-K 会让多音节词永远进不了菜单。
+        // 配额制保证每条切法都有自己的位置，第 0 条（贪心）仍排最前。
+        const quota = @max(@as(usize, 16), max_recall / segs.n);
+
+        var acc_n: usize = 0;
+        if (hot_n > 0) {
+            // hot 表本身按分数降序，取配额内的前若干条即可。
+            const take = @min(hot_n, quota);
+            var t: usize = 0;
+            while (t < take) : (t += 1) {
+                uniq.put(fba.allocator(), acc[t].idx, {}) catch {};
+            }
+            acc_n = take;
+        }
+
+        var si: usize = if (hot_n > 0) 1 else 0;
+        while (si < segs.n) : (si += 1) {
+            const toks = segs.tokens(si);
+            if (toks.len == 0) continue;
+            const key = seg.joinKey(toks, &key_buf) orelse continue;
+            if (key.len == 0) continue;
+
+            @memcpy(ext_buf[0..key.len], key);
+            ext_buf[key.len] = 0xFF;
+
+            seen.clearRetainingCapacity();
+            const m = self.collectTopK(self.full, key, ext_buf[0 .. key.len + 1], tmp[0..quota], &seen, fba.allocator());
+            if (m == 0) continue;
+
+            for (tmp[0..m]) |c| {
+                if (acc_n == max_recall) break;
+                if (uniq.contains(c.idx)) continue;
+                uniq.put(fba.allocator(), c.idx, {}) catch {};
+                acc[acc_n] = c;
+                acc_n += 1;
+            }
+        }
+
+        // B-1：所有切法的全拼都 0 命中，才走首字母兜底。
+        if (acc_n == 0) {
             @memcpy(ext_buf[0..norm.len], norm);
             ext_buf[norm.len] = 0xFF;
-            n = self.collectTopK(self.initials, norm, ext_buf[0 .. norm.len + 1], &buf, &seen, fba.allocator());
+            seen.clearRetainingCapacity();
+            const m = self.collectTopK(self.initials, norm, ext_buf[0 .. norm.len + 1], &tmp, &seen, fba.allocator());
+            if (m == 0) return &.{};
+            return try alloc.dupe(model.Candidate, tmp[0..m]);
         }
-        if (n == 0) return &.{};
 
-        return try alloc.dupe(model.Candidate, buf[0..n]);
+        std.mem.sortUnstable(model.Candidate, acc[0..acc_n], {}, struct {
+            fn lt(_: void, x: model.Candidate, y: model.Candidate) bool {
+                return model.better(x, y);
+            }
+        }.lt);
+
+        return try alloc.dupe(model.Candidate, acc[0..acc_n]);
     }
 
     /// 查热门前缀表；命中则把 300 条候选还原进 buf，返回条数。
@@ -528,6 +579,19 @@ pub const Dict = struct {
 
         const lo = Probe{ .pfx = packPfx(key), .key = key };
         const hi = Probe{ .pfx = packPfx(ext_buf[0 .. key.len + 1]), .key = ext_buf[0 .. key.len + 1] };
+        return std.sort.lowerBound(KeyItem, self.full, hi, cmpProbe) -
+            std.sort.lowerBound(KeyItem, self.full, lo, cmpProbe);
+    }
+
+    /// 诊断用：直接拿「已拼好的键」（可含 0x00）查命中的键条数，不做归一化。
+    pub fn rangeOf(self: *const Dict, key: []const u8) usize {
+        if (key.len == 0 or key.len >= 160) return 0;
+        var ext_buf: [161]u8 = undefined;
+        @memcpy(ext_buf[0..key.len], key);
+        ext_buf[key.len] = 0xFF;
+        const ext = ext_buf[0 .. key.len + 1];
+        const lo = Probe{ .pfx = packPfx(key), .key = key };
+        const hi = Probe{ .pfx = packPfx(ext), .key = ext };
         return std.sort.lowerBound(KeyItem, self.full, hi, cmpProbe) -
             std.sort.lowerBound(KeyItem, self.full, lo, cmpProbe);
     }

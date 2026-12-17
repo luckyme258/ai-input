@@ -82,6 +82,88 @@ pub fn segment(norm: []const u8, syl: Syllables, out: [][]const u8) usize {
     return n;
 }
 
+// ---------------- 多切法（WO-01） ----------------
+//
+// 单切法的病根：一个位置只给一条路，`henan` 被切成 `hen`+`an` → 查不到 `河南`；
+// `xian` 永远吃整节 → 永远出不了 `西安`。这里把「一条路」换成「最多 8 条路」。
+//
+// 顺序有担保：**第 0 条与 segment() 完全一致**（每位置先试最长音节），
+// 所以热门前缀表、简拼兜底这些依赖「主切法」的逻辑不需要改。
+
+pub const max_segs: usize = 8;
+pub const max_tokens: usize = 64;
+
+/// 多条切法。token 全部指向 `norm`，零分配。
+pub const Segs = struct {
+    toks: [max_segs][max_tokens][]const u8 = undefined,
+    lens: [max_segs]usize = [_]usize{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    n: usize = 0,
+
+    pub fn tokens(self: *const Segs, i: usize) []const []const u8 {
+        return self.toks[i][0..self.lens[i]];
+    }
+};
+
+const Enumer = struct {
+    norm: []const u8,
+    syl: Syllables,
+    out: *Segs,
+    cur: [max_tokens][]const u8 = undefined,
+
+    /// 深搜枚举切法：每位置先试最长音节，回溯时依次试更短的合法音节。
+    /// 到 8 条就停 —— 防 `aaaaaaaa` 这类指数爆炸。
+    fn walk(self: *Enumer, pos: usize, depth: usize) void {
+        if (self.out.n == max_segs) return;
+        if (pos == self.norm.len) {
+            @memcpy(self.out.toks[self.out.n][0..depth], self.cur[0..depth]);
+            self.out.lens[self.out.n] = depth;
+            self.out.n += 1;
+            return;
+        }
+        if (depth == max_tokens) return;
+
+        const m = longestMatch(self.norm, pos, self.syl);
+        if (m == 0) {
+            // 不成音节：单字节残片，唯一走法（与 segment() 一致）
+            self.cur[depth] = self.norm[pos .. pos + 1];
+            self.walk(pos + 1, depth + 1);
+            return;
+        }
+
+        var len = m;
+        while (len >= 1) : (len -= 1) {
+            if (!self.syl.has(self.norm[pos .. pos + len])) continue;
+            self.cur[depth] = self.norm[pos .. pos + len];
+            self.walk(pos + len, depth + 1);
+            if (self.out.n == max_segs) return;
+        }
+    }
+};
+
+/// 枚举切法，结果写进 `out`，返回条数（= `out.n`）。
+/// 含空格的输入只有一种切法（按空格分段），与 `segment()` 同义。
+pub fn segmentations(norm: []const u8, syl: Syllables, out: *Segs) usize {
+    out.n = 0;
+    if (norm.len == 0) return 0;
+
+    if (std.mem.indexOfScalar(u8, norm, ' ') != null) {
+        var it = std.mem.tokenizeScalar(u8, norm, ' ');
+        var n: usize = 0;
+        while (it.next()) |tok| {
+            if (n == max_tokens) break;
+            out.toks[0][n] = tok;
+            n += 1;
+        }
+        out.lens[0] = n;
+        out.n = if (n > 0) 1 else 0;
+        return out.n;
+    }
+
+    var e = Enumer{ .norm = norm, .syl = syl, .out = out };
+    e.walk(0, 0);
+    return out.n;
+}
+
 /// 把 token 序列拼成词典键：音节之间用 0x00 分隔（与 C# 的 pinyin.Replace(' ', '\0') 同构）。
 /// 返回写入长度；容量不足返回 null。
 pub fn joinKey(tokens: []const []const u8, buf: []u8) ?[]const u8 {
@@ -102,8 +184,9 @@ pub fn joinKey(tokens: []const []const u8, buf: []u8) ?[]const u8 {
 // ---------------- tests ----------------
 
 const testSyllables = [_][]const u8{
-    "a",  "ai", "an", "ba", "bang", "chang", "chuang", "de", "e", "hao",
-    "jia", "ma",  "ni", "o",  "shi", "tian", "xi", "xian", "zhuang", "zuo",
+    "a",   "ai", "an",  "ba", "bang", "chang", "chuang", "de",  "e",    "hao",
+    "he",  "hen", "jia", "ma", "nan",  "ni",    "o",      "shi", "tian", "xi",
+    "xian", "zhuang", "zuo",
 };
 
 fn tseg(input: []const u8, out: [][]const u8) usize {
@@ -154,4 +237,58 @@ test "joinKey 用 0x00 连接" {
     try std.testing.expectEqual(@as(usize, 6), k.len);
     try std.testing.expectEqual(@as(u8, 0), k[2]);
     try std.testing.expectEqualStrings("hao", k[3..]);
+}
+
+// ---------------- 多切法 ----------------
+
+fn hasSeg(s: *const Segs, parts: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < s.n) : (i += 1) {
+        const t = s.tokens(i);
+        if (t.len != parts.len) continue;
+        var same = true;
+        for (t, parts) |a, b| {
+            if (!std.mem.eql(u8, a, b)) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return true;
+    }
+    return false;
+}
+
+test "多切法：第 0 条与 segment() 一致" {
+    const cases = [_][]const u8{ "nihao", "xian", "henan", "zhongguo", "nb", "a" };
+    for (cases) |c| {
+        var one: [64][]const u8 = undefined;
+        const n1 = segment(c, .{ .items = &testSyllables }, &one);
+
+        var s: Segs = .{};
+        const n2 = segmentations(c, .{ .items = &testSyllables }, &s);
+        try std.testing.expect(n2 >= 1);
+        const t0 = s.tokens(0);
+        try std.testing.expectEqual(n1, t0.len);
+        for (0..n1) |i| try std.testing.expectEqualStrings(one[i], t0[i]);
+    }
+}
+
+test "多切法：xian 同时给出 [xian] 与 [xi,an]" {
+    var s: Segs = .{};
+    _ = segmentations("xian", .{ .items = &testSyllables }, &s);
+    try std.testing.expect(hasSeg(&s, &.{"xian"}));
+    try std.testing.expect(hasSeg(&s, &.{ "xi", "an" }));
+}
+
+test "多切法：henan 同时给出 [hen,an] 与 [he,nan]" {
+    var s: Segs = .{};
+    _ = segmentations("henan", .{ .items = &testSyllables }, &s);
+    try std.testing.expect(hasSeg(&s, &.{ "hen", "an" }));
+    try std.testing.expect(hasSeg(&s, &.{ "he", "nan" }));
+}
+
+test "多切法：条数上限 8（防指数爆炸）" {
+    var s: Segs = .{};
+    const n = segmentations("aaaaaaaaaaaaaaaa", .{ .items = &testSyllables }, &s);
+    try std.testing.expect(n <= max_segs);
 }
