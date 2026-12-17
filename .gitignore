@@ -1,27 +1,3 @@
-# .NET
-bin/
-obj/
-*.user
-.vs/
-
-# 本地数据（学习库、缓存），不入库
-data/local/
-*.db
-*.db-shm
-*.db-wal
-
-# 构建产物
-publish/
-dist/
-
-# 调试日志
-logs/
-*.log
-*.old.log
-
-# IDE
-.idea/
-*.suo
-
-# 测试/调试残留：learn.zig 单测若误用 cwd 相对路径会把分片写进仓库
-/zig/[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]/\n/zig/**/study-*.tsv\n
+/.zig-cache/
+# learn.zig 单测的分片只应落在临时目录；这条兜底防再次误提交
+/zig/**/study-*.tsv
