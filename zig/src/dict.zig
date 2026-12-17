@@ -100,6 +100,9 @@ pub const Dict = struct {
 
     fn normalize(freq: f64) f64 {
         if (freq <= 0) return 0;
+        // 试过对数归一化（log10(1+f)/log10(1+1e6)）让 >1 万的频段也有分辨率：
+        // **实测更差**（top-1 70.6%→58.7%，单字 100%→40%）。原因：本引擎把 base 当
+        // 「先验强度」用，压平高频段的领先幅度反而让噪声词挤到前面。故保持线性截断。
         return @min(@as(f64, 1.0), freq / max_base_frequency);
     }
 
