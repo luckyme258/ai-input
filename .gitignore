@@ -22,3 +22,6 @@ logs/
 # IDE
 .idea/
 *.suo
+
+# 测试/调试残留：learn.zig 单测若误用 cwd 相对路径会把分片写进仓库
+/zig/[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]/\n/zig/**/study-*.tsv\n
