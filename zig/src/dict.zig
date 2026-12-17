@@ -320,7 +320,10 @@ pub const Dict = struct {
                 if (acc_n == max_recall) break;
                 if (uniq.contains(c.idx)) continue;
                 uniq.put(fba.allocator(), c.idx, {}) catch {};
-                acc[acc_n] = c;
+                var stamped = c;
+                stamped.seg = @intCast(si);
+                stamped.syl = @intCast(@min(@as(usize, 255), toks.len));
+                acc[acc_n] = stamped;
                 acc_n += 1;
             }
         }

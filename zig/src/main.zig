@@ -477,6 +477,20 @@ fn runReach(
         var miss3: []const u8 = "";
         var miss_n: usize = 0;
 
+        // top-1 未中的归因（WO-17 的判据来源）：到底是被「主切法」压了、
+        // 还是 base 词频本身就更低、还是 exact/词长/下标这些规则判的。
+        var c_seg: usize = 0;
+        var c_base: usize = 0;
+        var c_exact: usize = 0;
+        var c_len: usize = 0;
+        var c_idx: usize = 0;
+        // 同音竞争：同一条拼音下有多少个候选，直接决定 top-1 的理论上界（= 1/k）。
+        var rival_sum: usize = 0;
+        var rival_n: usize = 0;
+        var wsum: f64 = 0;
+        var wsum_top1: f64 = 0;
+        var ceiling_sum: f64 = 0;
+
         for (d.entries) |e| {
             if (countSyllables(e.pinyin) != syl_cnt) continue;
             nth += 1;
@@ -498,7 +512,34 @@ fn runReach(
             }
             if (pos > 0) {
                 reach += 1;
-                if (pos == 1) top1 += 1;
+                var rivals: usize = 0;
+                for (cands) |c| {
+                    if (std.mem.eql(u8, c.pinyin, e.pinyin)) rivals += 1;
+                }
+                rival_sum += rivals;
+                rival_n += 1;
+                // 均匀抽样下「按词频完美排序」时的 top-1 上界：同音串里每个词各占 1/r。
+                ceiling_sum += if (rivals == 0) @as(f64, 0) else 1.0 / @as(f64, @floatFromInt(rivals));
+                wsum += e.base;
+                if (pos == 1) {
+                    top1 += 1;
+                    wsum_top1 += e.base;
+                } else {
+                    // 只统计「可达但没排第一」的样本，按 model.better 的比较顺序归因。
+                    const win = cands[0];
+                    const me = cands[pos - 1];
+                    if (win.exact != me.exact) {
+                        c_exact += 1;
+                    } else if (win.seg != me.seg) {
+                        c_seg += 1;
+                    } else if (win.base_freq != me.base_freq) {
+                        c_base += 1;
+                    } else if (win.text.len != me.text.len) {
+                        c_len += 1;
+                    } else {
+                        c_idx += 1;
+                    }
+                }
                 if (pos <= 10) top10 += 1;
             } else if (miss_n == 0) {
                 miss1 = e.word;
@@ -527,6 +568,16 @@ fn runReach(
             if (miss_n > 2) try w.print("、{s}", .{miss3});
             try w.writeAll("\n");
         }
+        if (c_seg + c_base + c_exact + c_len + c_idx > 0) {
+            try w.print("    top-1 未中归因：exact {d}｜被主切法压 {d}｜base 更低 {d}｜词更长 {d}｜纯下标 {d}\n", .{
+                c_exact, c_seg, c_base, c_len, c_idx,
+            });
+        }
+        try w.print("    同音竞争：平均 {d:.2} 个/串｜top-1 理论上界 {d:.1}%（完美词频排序也到不了更高）｜使用量加权 top-1 {d:.1}%\n", .{
+            if (rival_n == 0) @as(f64, 0) else @as(f64, @floatFromInt(rival_sum)) / @as(f64, @floatFromInt(rival_n)),
+            if (rival_n == 0) @as(f64, 0) else ceiling_sum * 100.0 / @as(f64, @floatFromInt(rival_n)),
+            if (wsum <= 0) @as(f64, 0) else wsum_top1 * 100.0 / wsum,
+        });
         total_seen += seen;
         total_reach += reach;
     }
