@@ -48,6 +48,38 @@ fn longestMatch(s: []const u8, start: usize, syl: Syllables) usize {
     return 0;
 }
 
+/// 某个位置上所有**合法音节长度**（降序，最多 max_syllable_len 条）。
+///
+/// 这是格图的地基：现在的 `segmentations()` 枚举的是「整条路径」，
+/// 于是同一前缀的最长选择会派生大量近亲把预算吃光（`xianjiaotongdaxue`
+/// 8 条全以 `xian|` 开头，`xi|an|...` 永远轮不到）。
+/// 改成「按位置问：这里能切几字节」之后，DP 只会在同一位置合并状态，
+/// 近亲变体不再互相挤压。
+///
+/// 注意：长度为 1 的位置只承认 a/o/e 单韵母（与 `longestMatch` 一致）；
+/// 不成音节的单字节残片不在这里返回，由调用方显式加一条残片边。
+pub fn lengthsAt(s: []const u8, start: usize, syl: Syllables, out: *[max_syllable_len]usize) usize {
+    if (start >= s.len) return 0;
+    const rest = s.len - start;
+    const max = @min(max_syllable_len, rest);
+    var n: usize = 0;
+    var len = max;
+    while (len >= 1) : (len -= 1) {
+        if (len == 1) {
+            if (isSingleVowel(s[start]) and syl.has(s[start .. start + 1])) {
+                out[n] = 1;
+                n += 1;
+            }
+            continue;
+        }
+        if (syl.has(s[start .. start + len])) {
+            out[n] = len;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 /// 切分。`norm` 必须已 trim + 转小写（纯 ASCII 字母与空格）。
 /// 结果写入 `out`，返回 token 数量；token 指向 `norm`，零分配。
 pub fn segment(norm: []const u8, syl: Syllables, out: [][]const u8) usize {
@@ -291,4 +323,45 @@ test "多切法：条数上限 8（防指数爆炸）" {
     var s: Segs = .{};
     const n = segmentations("aaaaaaaaaaaaaaaa", .{ .items = &testSyllables }, &s);
     try std.testing.expect(n <= max_segs);
+}
+
+test "lengthsAt：按位置枚举，降序，单韵母只认 a/o/e" {
+    const syl = Syllables{ .items = &testSyllables };
+
+    // "xianjia..." 位置 0：xian(4) 与 xi(2) 都合法，降序返回
+    var buf: [max_syllable_len]usize = undefined;
+    var n = lengthsAt("xianjia", 0, syl, &buf);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(@as(usize, 4), buf[0]); // xian
+    try std.testing.expectEqual(@as(usize, 2), buf[1]); // xi
+
+    // "an" 位置 0：an(2) 与 a(1) 都合法
+    n = lengthsAt("an", 0, syl, &buf);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(@as(usize, 2), buf[0]);
+    try std.testing.expectEqual(@as(usize, 1), buf[1]);
+
+    // "ni" 位置 1（i）：i 不是 a/o/e，单字节不成音节 → 0 条
+    n = lengthsAt("ni", 1, syl, &buf);
+    try std.testing.expectEqual(@as(usize, 0), n);
+
+    // 越界安全
+    n = lengthsAt("ni", 2, syl, &buf);
+    try std.testing.expectEqual(@as(usize, 0), n);
+}
+
+test "lengthsAt：与贪心最长匹配自洽（最长项 == segment 的首个 token）" {
+    const syl = Syllables{ .items = &testSyllables };
+    const cases = [_][]const u8{ "xian", "anhao", "nihaoma", "chuangzuo" };
+    for (cases) |c| {
+        var buf: [max_syllable_len]usize = undefined;
+        const n = lengthsAt(c, 0, syl, &buf);
+        var out: [16][]const u8 = undefined;
+        var got: usize = 0;
+        const want = segment(c, syl, &out);
+        _ = &got;
+        if (n == 0) continue;
+        try std.testing.expectEqual(out[0].len, buf[0]);
+        try std.testing.expect(want >= 1);
+    }
 }

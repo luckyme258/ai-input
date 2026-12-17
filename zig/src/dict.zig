@@ -259,7 +259,7 @@ pub const Dict = struct {
 
         // WO-01：一条路 → 最多 8 条路。第 0 条与老的贪心切法逐字节一致。
         var segs: seg.Segs = .{};
-        if (seg.segmentations(norm, self.syllables(), &segs) == 0) return &.{};
+        if (self.segmentationsPruned(norm, &segs) == 0) return self.initialsFallback(alloc, norm);
 
         var key_buf: [160]u8 = undefined;
         var ext_buf: [162]u8 = undefined;
@@ -348,6 +348,99 @@ pub const Dict = struct {
 
         return try alloc.dupe(model.Candidate, acc[0..acc_n]);
     }
+
+    /// 首字母兜底：全拼（任意切法）0 命中时的最后一级。
+    fn initialsFallback(self: *const Dict, alloc: std.mem.Allocator, norm: []const u8) ![]model.Candidate {
+        if (norm.len + 1 > 162) return &.{};
+        var ext_buf: [162]u8 = undefined;
+        @memcpy(ext_buf[0..norm.len], norm);
+        ext_buf[norm.len] = 0xFF;
+
+        var seen_buf: [64 * 1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&seen_buf);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var tmp: [max_recall]model.Candidate = undefined;
+
+        const m = self.collectTopK(self.initials, norm, ext_buf[0 .. norm.len + 1], &tmp, &seen, fba.allocator());
+        if (m == 0) return &.{};
+        std.mem.sortUnstable(model.Candidate, tmp[0..m], {}, struct {
+            fn lt(_: void, x: model.Candidate, y: model.Candidate) bool {
+                return model.better(x, y);
+            }
+        }.lt);
+        return try alloc.dupe(model.Candidate, tmp[0..m]);
+    }
+
+    /// 带「前缀存在性」剪枝的切法枚举（P2）。
+    ///
+    /// 与原 `segmentations()` 的唯一差别：每走一步先问词典「这条半成品键还有键吗」，
+    /// 没有就剪枝，不再占名额。原版死路也占名额，于是
+    /// `xianjiaotongdaxue` 的 8 条全被 `xian|…` 的近亲占满，`xi|an|…` 永远轮不到。
+    ///
+    /// 顺序与旧版一致（每个位置先试最长音节），所以**只要旧版第 0 条是活的，两者逐位相同**；
+    /// 旧版第 0 条是死路时，新版会跳过它 —— 这正是要修的缺陷。
+    pub fn segmentationsPruned(self: *const Dict, norm: []const u8, out: *seg.Segs) usize {
+        if (std.mem.indexOfScalar(u8, norm, ' ') != null) {
+            return seg.segmentations(norm, self.syllables(), out);
+        }
+        var w = PWalk{ .d = self, .norm = norm, .out = out };
+        w.walk(0, 0, 0);
+        return out.n;
+    }
+
+    const PWalk = struct {
+        d: *const Dict,
+        norm: []const u8,
+        out: *seg.Segs,
+        key_buf: [160]u8 = undefined,
+        toks: [seg.max_tokens][]const u8 = undefined,
+        nodes: usize = 0,
+
+        /// 把 token 追加到半成品键后面（音节间 0x00），返回新长度；放不下返回 null。
+        fn pushTok(self: *PWalk, klen: usize, tok: []const u8) ?usize {
+            const sep: usize = if (klen == 0) 0 else 1;
+            const need = klen + sep + tok.len;
+            if (need > self.key_buf.len) return null;
+            if (sep == 1) self.key_buf[klen] = 0;
+            @memcpy(self.key_buf[klen + sep .. need], tok);
+            return need;
+        }
+
+        fn walk(self: *PWalk, pos: usize, depth: usize, klen: usize) void {
+            if (self.out.n == seg.max_segs) return;
+            self.nodes += 1;
+
+            if (pos == self.norm.len) {
+                @memcpy(self.out.toks[self.out.n][0..depth], self.toks[0..depth]);
+                self.out.lens[self.out.n] = depth;
+                self.out.n += 1;
+                return;
+            }
+            if (depth == seg.max_tokens) return;
+
+            var lens: [seg.max_syllable_len]usize = undefined;
+            const n_len = seg.lengthsAt(self.norm, pos, self.d.syllables(), &lens);
+
+            if (n_len == 0) {
+                // 不成音节：单字节残片，唯一走法（与原版一致）
+                const tok = self.norm[pos .. pos + 1];
+                const nk = self.pushTok(klen, tok) orelse return;
+                if (self.d.rangeOf(self.key_buf[0..nk]) == 0) return;
+                self.toks[depth] = tok;
+                self.walk(pos + 1, depth + 1, nk);
+                return;
+            }
+
+            for (lens[0..n_len]) |len| {
+                const tok = self.norm[pos .. pos + len];
+                const nk = self.pushTok(klen, tok) orelse continue;
+                if (self.d.rangeOf(self.key_buf[0..nk]) == 0) continue; // 死路，剪掉
+                self.toks[depth] = tok;
+                self.walk(pos + len, depth + 1, nk);
+                if (self.out.n == seg.max_segs) return;
+            }
+        }
+    };
 
     /// 查热门前缀表；命中则把 300 条候选还原进 buf，返回条数。
     fn lookupHot(self: *const Dict, key: []const u8, buf: []model.Candidate) ?usize {

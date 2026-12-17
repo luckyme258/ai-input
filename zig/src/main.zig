@@ -33,7 +33,7 @@ const usage =
     \\  aiime bench  <词典目录|tsv|bin> [迭代次数]   加载耗时 + 召回/排序耗时
     \\  aiime recall <词典目录|tsv|bin> <拼音>        列出候选
     \\  aiime span   <词典目录|tsv|bin> <拼音>        单次召回的耗时拆解
-    \\  aiime segs   <词典目录|tsv|bin> <拼音>        列出全部切法（诊断贪心 vs 多切）
+    \\  aiime segs   <词典目录|tsv|bin> <拼音>        列出全部切法（诊断：前缀剪枝后实际枚举到的路，即 recall 真用的那批）
     \\  aiime reach  <词典> <最小音节> <最大音节> [抽样数]  从词典反查可达率（自证式召回测试）
     \\  aiime keys   <词典目录|tsv|bin>               逐字击键回放
     \\  aiime eval   <词典> <语料.tsv> [候选上限]      离线评测（headless，只打数字）
@@ -396,7 +396,7 @@ fn runSegs(
     for (query[0..n_in], 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
 
     var segs: engine.segment.Segs = .{};
-    const n = engine.segment.segmentations(buf[0..n_in], d.syllables(), &segs);
+    const n = d.segmentationsPruned(buf[0..n_in], &segs);
     try w.print("「{s}」切法 {d} 条（上限 {d}）：\n", .{ buf[0..n_in], n, engine.segment.max_segs });
     var i: usize = 0;
     while (i < segs.n) : (i += 1) {
