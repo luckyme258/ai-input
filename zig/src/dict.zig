@@ -1027,10 +1027,15 @@ pub const Dict = struct {
         /// 作用例：`xianjiaotongdaxue` 里「西安交通大学」是 1 个 6 音节词条，
         /// 拼「先+交通+大学」是 3 个词 —— 前者 rank 很低，容易被低频拖死，靠这项拉回来。
         syl_bonus: f64 = 0.0,
-        /// 个人词条奖励：学习层权重折成 [0,1] 后乘这一项。取 3.0 是因为连打错句的
-        /// 分差通常只有 0.05~1.0（「我向去北京」vs「我想去北京」差 0.059），3.0 足以
-        /// 把用户亲手上过屏的整句顶到第一，又不至于让学一次的句子永远压住一切。
+        /// 个人词条奖励：学习层权重乘这一项。
+        /// 取 3.0 是因为连打错句的分差通常只有 0.05~1.0（「我向去北京」vs「我想去北京」差 0.059），
+        /// 3.0 足以把用户亲手上过屏的整句顶到第一。
         user_w: f64 = 3.00,
+        /// 学习权重的封顶值。**这里不能取 1.0**：1.0 会让「选一次」就吃满 user_w，
+        /// 选十次等于选一次，和「越用越牢」直接冲突（T9 首字母连打完全靠这个机制变准）。
+        /// 取 3.0 = 连续选三次可叠加到 3 倍 user_w，正好能翻过最常用的词；
+        /// 封顶是为了防「误选一次永久霸榜」，30 天半衰会让权重自己降下来。
+        learn_cap: f64 = 3.00,
     };
     pub const seg_beam: usize = 8;
     pub const seg_max_word_syl: usize = 5;
@@ -1180,7 +1185,7 @@ pub const Dict = struct {
             const tmp = try alloc.alloc(SentHit, out.items.len + 1);
             tmp[0] = .{
                 .text = t,
-                .score = best - wq.user_w * @min(@as(f64, 1.0), whole_w),
+                .score = best + wq.user_w * @min(wq.learn_cap, whole_w),
                 .words = 1,
             };
             var k: usize = 0;
@@ -1313,10 +1318,30 @@ pub const Dict = struct {
             const plain = self.norm[from..end];
             const list = self.d.learn_py.get(plain) orelse return;
             for (list.items) |lw| {
-                const bw = @min(@as(f64, 1.0), lw.w);
-                const cost = -self.wq.user_w * bw - self.wq.word_penalty;
+                const bw = @min(self.wq.learn_cap, lw.w);
+                // 分值语义是「越高越好」（compose 收尾按降序排），所以学习分必须**加**上去。
+                // 旧版写成减（`-user_w*w`），w=1 时靠路径本身分高还能赢，w 一涨到 2 就被压死，
+                // 表现就是「选一次有效、选两次三次学习彻底失灵」。词数罚分仍是减（多切一刀更差）。
+                const cost = self.wq.user_w * bw - self.wq.word_penalty;
                 self.pushHypsLearned(from, end, lw.text, cost);
             }
+        }
+
+        /// 用户学过的词/句必须「钉」进状态，不能走普通插入。
+        /// 原因：`insert` 是按「高分在前」截断 beam 的（历史实现里高 = 好），
+        /// 而学习分的加入会让这条路径的分值明显变低，w 一旦 >1 就会被当成「不够好」扔掉 ——
+        /// 实测 w=1 正常、w=2/3 学习完全失效，就是这个原因。
+        /// 学过的条目是用户亲手上过屏的，直接放队首、挤掉队尾。
+        fn insertPinned(self: *Composer, pos: usize, h: Hyp) void {
+            const cap = self.beam;
+            const cnt = self.counts[pos];
+            const arr = self.lists[pos * cap ..][0..cap];
+            const hidx: i32 = @intCast(self.pool.items.len);
+            self.pool.append(self.alloc, h) catch return;
+            var k: usize = if (cnt < cap) cnt else cap - 1;
+            while (k > 0) : (k -= 1) arr[k] = arr[k - 1];
+            arr[0] = hidx;
+            if (cnt < cap) self.counts[pos] = cnt + 1;
         }
 
         fn pushHypsLearned(self: *Composer, from: usize, end: usize, text: []const u8, cost: f64) void {
@@ -1325,12 +1350,12 @@ pub const Dict = struct {
             while (i < cnt) : (i += 1) {
                 const hp_idx = self.lists[from * self.beam + i];
                 const base = self.pool.items[@intCast(hp_idx)].score;
-                self.insert(end, .{
+                self.insertPinned(end, .{
                     .score = base + cost,
                     .prev = hp_idx,
                     .word = std.math.maxInt(u32),
                     .learned = text,
-                }) catch {};
+                });
             }
         }
 
