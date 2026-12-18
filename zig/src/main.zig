@@ -83,9 +83,12 @@ pub fn main(init: std.process.Init) !void {
         var t9 = false;
         var seg_mode = false;
         var seg_w = engine.SegWeights{};
+        var t9_w: f64 = 2.0;
         for (argv[4..]) |a| {
             if (std.mem.eql(u8, a, "--t9")) {
                 t9 = true;
+            } else if (std.mem.startsWith(u8, a, "--t9w=")) {
+                t9_w = std.fmt.parseFloat(f64, a["--t9w=".len..]) catch t9_w;
             } else if (std.mem.eql(u8, a, "--seg")) {
                 seg_mode = true;
             } else if (std.mem.startsWith(u8, a, "--segw=")) {
@@ -98,7 +101,7 @@ pub fn main(init: std.process.Init) !void {
                 max_c = std.fmt.parseInt(usize, a, 10) catch max_c;
             }
         }
-        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, t9, seg_mode, seg_w, w);
+        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, t9, seg_mode, seg_w, t9_w, w);
     } else if (std.mem.eql(u8, cmd, "t9")) {
         if (argv.len < 4) return usageErr(io, "t9 需要词典路径与数字串（2~9）");
         var show: usize = 20;

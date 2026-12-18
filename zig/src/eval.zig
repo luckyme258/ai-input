@@ -83,6 +83,7 @@ pub fn run(
     t9: bool,
     seg: bool,
     seg_w: engine.SegWeights,
+    t9_w: f64,
     w: *std.Io.Writer,
 ) !void {
     const t_load0 = nowNs(io);
@@ -152,7 +153,7 @@ pub fn run(
         else
             try d.recall(scratch, py);
         var store = engine.Store{};
-        engine.rank.rank(cands, .{ .previous = prev_buf[0..prev_n] }, &store, if (t9) .{ .t9_fit = 2.0 } else .{});
+        engine.rank.rank(cands, .{ .previous = prev_buf[0..prev_n] }, &store, if (t9) .{ .t9_fit = t9_w } else .{});
 
         // 候选文本池：`--seg` 时先走连打组合；组合不出整句（比如输入是简拼 `tq`）
         // 就退回原来的召回+排序，保证同一份语料两种模式可比。
