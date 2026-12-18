@@ -146,6 +146,16 @@ fn recallHits(hp: *Handle, a: std.mem.Allocator, q: []const u8, prev: ?[*:0]cons
     return cands;
 }
 
+/// T9 与全拼共用同一条打分链，只是召回入口不同（数字键索引 vs 拼音切法）。
+fn recallHitsT9(hp: *Handle, a: std.mem.Allocator, q: []const u8, prev: ?[*:0]const u8) ![]const engine.Candidate {
+    const cands = try hp.dict.recallT9(a, q, 0);
+    var prev_buf: [8][]const u8 = undefined;
+    const prev_words = if (prev) |p| splitPrev(&prev_buf, std.mem.span(p)) else &[_][]const u8{};
+    var store = engine.Store{ .profile = hp.prof, .learn = hp.study };
+    engine.rank.rank(cands, .{ .previous = prev_words }, &store, .{});
+    return cands;
+}
+
 /// 兼容出口：JSON 字符串。壳侧老代码继续用它，新代码用 `ai_ime_recall_c`。
 pub export fn ai_ime_recall(
     h: ?*anyopaque,
@@ -215,6 +225,48 @@ pub export fn ai_ime_recall_c(
     else
         recallHits(hp, a, q, prev) catch |e| {
             setErr("召回失败：" ++ "{s}", .{@errorName(e)});
+            return null;
+        };
+
+    const limit: usize = if (max <= 0) 0 else @intCast(max);
+    const chunk = engine.abi.buildChunk(gpa, cands, limit) catch |e| {
+        setErr("装箱失败：" ++ "{s}", .{@errorName(e)});
+        return null;
+    };
+    return @ptrCast(chunk.ptr);
+}
+
+/// T9 九宫格出口：输入数字串（`2`~`9`），走字典的数字键索引。
+/// 返回与 `ai_ime_recall_c` 完全相同的 chunk 结构，候选的 `pinyin` 是该词的真实全拼，
+/// 供九宫格候选栏显示拼音注释。
+pub export fn ai_ime_recall_t9(
+    h: ?*anyopaque,
+    digits: ?[*:0]const u8,
+    prev: ?[*:0]const u8,
+    max: i32,
+) ?*anyopaque {
+    clearErr();
+    const hp: *Handle = @ptrCast(@alignCast(h orelse {
+        setErr("句柄为空", .{});
+        return null;
+    }));
+    const q = std.mem.span(digits orelse {
+        setErr("数字串为空", .{});
+        return null;
+    });
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    hp.mutex.lockUncancelable(hp.io);
+    defer hp.mutex.unlock(hp.io);
+
+    const cands = if (q.len == 0)
+        &[_]engine.Candidate{}
+    else
+        recallHitsT9(hp, a, q, prev) catch |e| {
+            setErr("T9 召回失败：" ++ "{s}", .{@errorName(e)});
             return null;
         };
 

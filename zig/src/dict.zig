@@ -84,6 +84,11 @@ pub const Dict = struct {
     entries: []Entry = &.{},
     full: []KeyItem = &.{},
     initials: []KeyItem = &.{},
+    /// T9 数字键索引：`full` 的每个键按音节字母映射成 2~9 数字串（去 0x00 分隔符）。
+    /// 存在的意义：九宫格输入的是数字（`426`），不能直接当拼音召回；有了这份键，
+    /// T9 就是「同一套区间扫描 + top-K」，不需要枚举拼音路径再做多路合并（那会
+    /// 在 `xian` 这类输入上炸出上百万条字母组合，且跨路排序没有共同基准）。
+    t9: []KeyItem = &.{},
     syllable_list: []const []const u8 = &.{},
     /// 热门前缀表：1~2 个字母的整串前缀 → 预先排好的 top-300 词条下标（扁平存放）。
     /// 存在的意义：不做表的首次按键要走「3,500 条里选前 300」（0.5~1.6 ms），
@@ -225,6 +230,7 @@ pub const Dict = struct {
 
         // 热门前缀表必须在 full 排序之后建（依赖有序区间的二分）。
         try self.buildHot(a);
+        try self.buildT9Keys(a);
 
         self.stats = .{
             .entries = self.entries.len,
@@ -244,6 +250,90 @@ pub const Dict = struct {
 
     pub fn syllables(self: *const Dict) seg.Syllables {
         return .{ .items = self.syllable_list };
+    }
+
+    /// 字母 → 九宫格数字（`abc`→2 … `wxyz`→9）。非字母返回 0。
+    pub fn digitOf(ch: u8) u8 {
+        return switch (ch) {
+            'a', 'b', 'c' => '2',
+            'd', 'e', 'f' => '3',
+            'g', 'h', 'i' => '4',
+            'j', 'k', 'l' => '5',
+            'm', 'n', 'o' => '6',
+            'p', 'q', 'r', 's' => '7',
+            't', 'u', 'v' => '8',
+            'w', 'x', 'y', 'z' => '9',
+            else => 0,
+        };
+    }
+
+    /// 把一条全拼键（音节间 0x00）压成纯数字串；出现无法映射的字节返回 0 长度。
+    /// 写入 `buf`，返回长度（0 = 跳过该键）。
+    pub fn digitKeyOf(key: []const u8, buf: []u8) usize {
+        var n: usize = 0;
+        for (key) |ch| {
+            if (ch == 0) continue;
+            const d = digitOf(ch);
+            if (d == 0 or n == buf.len) return 0;
+            buf[n] = d;
+            n += 1;
+        }
+        return n;
+    }
+
+    /// 从已按字节序排好的 `full` 构建 `t9`：一键一名额，键 = 纯数字串。
+    /// 复杂度 O(键数 × 键长)；78672 词条实测见 `index_ms`/`sort_ms` 拆解。
+    fn buildT9Keys(self: *Dict, a: std.mem.Allocator) !void {
+        var list: std.ArrayListUnmanaged(KeyItem) = .empty;
+        try list.ensureTotalCapacity(a, self.full.len);
+        var buf: [160]u8 = undefined;
+        for (self.full) |it| {
+            const n = digitKeyOf(it.key, &buf);
+            if (n == 0) continue;
+            const key = try a.dupe(u8, buf[0..n]);
+            list.appendAssumeCapacity(.{ .pfx = packPfx(key), .key = key, .base = it.base, .idx = it.idx });
+        }
+        std.mem.sortUnstable(KeyItem, list.items, {}, cmpKeyItem);
+        self.t9 = list.items;
+    }
+
+    /// T9 召回：`digits_raw` 是用户按下的数字串（`2`~`9`，允许夹 `'`/空格），
+    /// 按「数字键前缀」在 `t9` 上做区间扫描 + 定长 top-K，排序规则与全拼完全一致
+    /// （拼音完全匹配 → 基础词频 → 短词优先 → 词条下标）。
+    ///
+    /// 为什么不做「数字串 → 拼音串枚举再逐条召回」：每个数字最多 4 个字母，
+    /// 9 位输入就是 4^9 = 262,144 条候选拼音串，枚举本身就把一次按键拖到几十毫秒；
+    /// 而且跨路合并缺少共同基准（各路的 base/syl 不可比），排序会随切法抖动。
+    pub fn recallT9(
+        self: *const Dict,
+        alloc: std.mem.Allocator,
+        digits_raw: []const u8,
+        limit: usize,
+    ) ![]model.Candidate {
+        var key_buf: [128]u8 = undefined;
+        var n: usize = 0;
+        for (digits_raw) |ch| {
+            if (ch >= '2' and ch <= '9') {
+                if (n == key_buf.len) break;
+                key_buf[n] = ch;
+                n += 1;
+            }
+        }
+        if (n == 0 or self.t9.len == 0) return &.{};
+
+        const key = key_buf[0..n];
+        var ext_buf: [130]u8 = undefined;
+        @memcpy(ext_buf[0..key.len], key);
+        ext_buf[key.len] = 0xFF;
+
+        const k = @min(if (limit == 0) max_recall else limit, max_recall);
+        var tmp: [max_recall]model.Candidate = undefined;
+        var seen_buf: [64 * 1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&seen_buf);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        const m = self.collectTopK(self.t9, key, ext_buf[0 .. key.len + 1], tmp[0..k], &seen, fba.allocator());
+        if (m == 0) return &.{};
+        return try alloc.dupe(model.Candidate, tmp[0..m]);
     }
 
     /// 召回。返回的切片由 `alloc` 持有（调用方通常给 arena）。
@@ -973,6 +1063,10 @@ pub fn openBin(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Dict {
 
     const hi = std.mem.bytesAsSlice(u32, bytes[h.off_hot_idx..][0 .. h.hot_idx_count * @sizeOf(u32)]);
     self.hot_idx = try a.dupe(u32, @alignCast(hi));
+
+    // dict.bin 里暂不落盘 t9 键：先在内存里从 full 推出来，等 T9 语义稳定再进格式
+    // （进格式要同时改 packDict / bin_version，过早固化会让调参每次都得重新打包）。
+    try self.buildT9Keys(a);
 
     const t_done = std.Io.Timestamp.now(io, .awake).nanoseconds;
 
