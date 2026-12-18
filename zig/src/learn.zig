@@ -105,6 +105,8 @@ pub const Store = struct {
     arena: std.heap.ArenaAllocator,
     word_w: std.StringHashMapUnmanaged(f64) = .empty,
     /// 词 → 命中键数/上屏次数等明细，先只留权重，其余列等接入排序时再加。
+    /// 重放时记下的目录，append 时直接用，调用方不必再传一遍。
+    dir: []const u8 = "",
     events: usize = 0,
     dups: usize = 0,
     bad_lines: usize = 0,
@@ -112,6 +114,18 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         self.arena.deinit();
+    }
+
+    /// 增量加权重（不落盘，落盘由 append 负责）。用于 IME 主路径：学一个词就立刻生效，
+    /// 不必每次 recall 都重放整份日志。
+    pub fn bumpWord(self: *Store, word: []const u8, delta: f64) !void {
+        const a = self.arena.allocator();
+        const gop = try self.word_w.getOrPut(a, word);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try a.dupe(u8, word);
+            gop.value_ptr.* = 0;
+        }
+        gop.value_ptr.* += delta;
     }
 
     pub fn weight(self: *const Store, word: []const u8) f64 {
@@ -134,6 +148,8 @@ pub fn replay(
     var store = Store{ .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer store.deinit();
     const a = store.arena.allocator();
+
+    store.dir = try a.dupe(u8, dir_path);
 
     const full_dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return store,

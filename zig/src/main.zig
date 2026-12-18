@@ -41,6 +41,9 @@ const usage =
     \\  aiime profile <profile.db>                    读用户记忆库，打印规模/抽样/查询耗时
     \\  aiime dump   <profile.db> <表名>              按 rowid 顺序导出整表（对拍用）
     \\  aiime rank   <词典> <拼音> [profile.db] [上文词...]  带个人记忆的排序（省略 db 即纯静态）
+    \\  aiime learn  <学习目录> <词> <拼音> [上文词]          追加一条学习事件（按 UTC 天分片）
+    \\  aiime lstat  <学习目录> [now_ts]                     重放日志、按半衰期算权重并打印前 10
+    \\  aiime rerank <词典> <拼音> <学习目录> [上文词]        带学习层的召回排序（验证上浮）
     \\
 ;
 

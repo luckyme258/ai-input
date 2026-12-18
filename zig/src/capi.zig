@@ -23,7 +23,8 @@ const gpa = std.heap.smp_allocator;
 
 /// 版本号：高位 major、低 16 位 build。C# 侧启动时比对，避免 dll 与壳错配。
 /// 2：新增 ai_ime_learn / ai_ime_learn_bigram / ai_ime_learn_trigram。
-const abi_version: u32 = (1 << 16) | 2;
+/// 3：新增 ai_ime_study（接学习目录，重放 TSV 事件）。
+const abi_version: u32 = (1 << 16) | 3;
 
 const Handle = struct {
     threaded: std.Io.Threaded,
@@ -33,6 +34,8 @@ const Handle = struct {
     /// 记忆快照是可变哈希表：召回在读、学习在写，TSF 的调用线程又不保证唯一，
     /// 所以召回与学习都要串行化（无竞争时只是一次原子交换）。
     mutex: std.Io.Mutex = .init,
+    /// WO-23：学习层（TSV 事件重放）。null = 没接学习目录，纯静态 + profile 行为不变。
+    study: ?*engine.learn.Store = null,
 };
 
 // ---------------- 字符串工具 ----------------
@@ -101,6 +104,10 @@ pub export fn ai_ime_open(dict_path: ?[*:0]const u8, profile_path: ?[*:0]const u
     // Threaded 必须活到进程结束：它持有 io 的线程池/完成端口。
     h.threaded = std.Io.Threaded.init(gpa, .{});
     h.io = h.threaded.io();
+    // create() 给的是未初始化内存，逐字段赋值不会跑默认值，
+    // 所以带默认值的字段（mutex 的 .init、study 的 null）必须显式写。
+    h.mutex = .init;
+    h.study = null;
 
     h.dict = engine.openDict(gpa, h.io, std.mem.span(dp)) catch |e| {
         h.threaded.deinit();
@@ -129,6 +136,10 @@ pub export fn ai_ime_close(h: ?*anyopaque) void {
     if (hp.prof) |p| {
         p.deinit();
         gpa.destroy(p);
+    }
+    if (hp.study) |st| {
+        st.deinit();
+        gpa.destroy(st);
     }
     hp.dict.deinit();
     gpa.destroy(hp.dict);
@@ -173,7 +184,7 @@ pub export fn ai_ime_recall(
     var prev_buf: [8][]const u8 = undefined;
     const prev_words = if (prev) |p| splitPrev(&prev_buf, std.mem.span(p)) else &[_][]const u8{};
 
-    var store = engine.Store{ .profile = hp.prof };
+    var store = engine.Store{ .profile = hp.prof, .learn = hp.study };
     engine.rank.rank(cands, .{ .previous = prev_words }, &store, .{});
 
     var aw = std.Io.Writer.Allocating.init(gpa);
@@ -199,6 +210,42 @@ pub export fn ai_ime_recall(
     return dupZ(aw.written()) catch null;
 }
 
+/// 打开（或重开）学习目录：重放所有 `study-*.tsv`，把衰减权重装进内存。
+/// 返回 1 = 已接上；0 = 参数/IO 失败。目录不存在不算失败（首次使用时 append 会建）。
+pub export fn ai_ime_study(h: ?*anyopaque, dir: ?[*:0]const u8) i32 {
+    clearErr();
+    const hp: *Handle = @ptrCast(@alignCast(h orelse {
+        setErr("句柄为空", .{});
+        return 0;
+    }));
+    const d = std.mem.span(dir orelse {
+        setErr("学习目录为空", .{});
+        return 0;
+    });
+
+    hp.mutex.lockUncancelable(hp.io);
+    defer hp.mutex.unlock(hp.io);
+
+    if (hp.study) |old| {
+        old.deinit();
+        gpa.destroy(old);
+        hp.study = null;
+    }
+
+    const st = gpa.create(engine.learn.Store) catch {
+        setErr("分配学习层失败", .{});
+        return 0;
+    };
+    const now: i64 = @intCast(@divFloor(@divFloor(std.Io.Timestamp.now(hp.io, .real).nanoseconds, std.time.ns_per_ms), 1000));
+    st.* = engine.learn.replay(gpa, hp.io, d, now, engine.learn.default_half_life_days) catch |e| {
+        gpa.destroy(st);
+        setErr("重放学习日志失败：{s}", .{@errorName(e)});
+        return 0;
+    };
+    hp.study = st;
+    return 1;
+}
+
 pub export fn ai_ime_free(s: ?[*:0]u8) void {
     const p = s orelse return;
     const base = @as([*]u8, @ptrCast(p)) - 8;
@@ -221,10 +268,6 @@ pub export fn ai_ime_learn(h: ?*anyopaque, word: ?[*:0]const u8, delta: f64) i32
         setErr("句柄为空", .{});
         return 0;
     }));
-    const prof = hp.prof orelse {
-        setErr("没有个人记忆库（以纯词典模式打开）", .{});
-        return 0;
-    };
     const w = std.mem.span(word orelse {
         setErr("词为空", .{});
         return 0;
@@ -233,7 +276,41 @@ pub export fn ai_ime_learn(h: ?*anyopaque, word: ?[*:0]const u8, delta: f64) i32
     hp.mutex.lockUncancelable(hp.io);
     defer hp.mutex.unlock(hp.io);
 
-    return if (prof.bumpWord(w, delta)) 1 else 0;
+    if (hp.prof == null and hp.study == null) {
+        setErr("既没有个人记忆库也没有学习目录（纯词典模式）", .{});
+        return 0;
+    }
+
+    var ok: i32 = 0;
+    if (hp.prof) |prof| {
+        if (prof.bumpWord(w, delta)) ok = 1;
+    }
+    // WO-23：学习层是「事实日志」，先落盘再动内存，写盘失败就不要假装学到了。
+    if (hp.study) |st| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const now_ms = @divFloor(std.Io.Timestamp.now(hp.io, .real).nanoseconds, std.time.ns_per_ms);
+        const ev = engine.learn.Event{
+            .ts = @intCast(@divFloor(now_ms, 1000)),
+            .dev = "capi",
+            .seq = @intCast(@max(@as(i128, 1), now_ms)),
+            .word = w,
+            .py = "",
+            .act = "pick",
+            .rank = 0,
+            .keys = 0,
+        };
+        engine.learn.append(hp.io, arena.allocator(), st.dir, ev) catch |e| {
+            setErr("学习事件写盘失败：{s}", .{@errorName(e)});
+            return 0;
+        };
+        st.bumpWord(w, delta) catch {
+            setErr("学习层内存更新失败", .{});
+            return 0;
+        };
+        ok = 1;
+    }
+    return ok;
 }
 
 pub export fn ai_ime_learn_bigram(h: ?*anyopaque, prev: ?[*:0]const u8, next: ?[*:0]const u8) i32 {
@@ -358,4 +435,68 @@ test "JSON 转义覆盖引号/反斜杠/控制字符" {
     defer aw.deinit();
     try writeJsonStr(&aw.writer, "a\"b\\c\nd\u{1}");
     try testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001\"", aw.written());
+}
+
+// ---------------- tests ----------------
+
+test "WO-23：接学习目录后，学一次就上浮，重开仍在" {
+    // packDict 内部有一次性 pool，用 arena 兜住，避免 leaks 检测误报。
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer arena.deinit();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "d.tsv", .data =
+        "南海\tnan hai\tnh\t300\n" ++
+        "你好\tni hao\tnh\t100\n" ++
+        "城市\tcheng shi\tcs\t900\n" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const dir_path = path_buf[0..n];
+
+    const d = try engine.Dict.load(a, std.testing.io, dir_path);
+    defer {
+        d.deinit();
+        a.destroy(d);
+    }
+
+    const bin = try std.fs.path.join(a, &.{ dir_path, "d.bin" });
+    defer a.free(bin);
+    _ = try engine.packDict(d, std.testing.io, bin, a);
+
+    const study = try std.fs.path.join(a, &.{ dir_path, "study" });
+    defer a.free(study);
+
+    const bin_z = try a.allocSentinel(u8, bin.len, 0);
+    defer a.free(bin_z);
+    @memcpy(bin_z, bin);
+    const study_z = try a.allocSentinel(u8, study.len, 0);
+    defer a.free(study_z);
+    @memcpy(study_z, study);
+
+    const h = ai_ime_open(bin_z.ptr, null) orelse return error.OpenFailed;
+    defer ai_ime_close(h);
+
+    try std.testing.expectEqual(@as(i32, 1), ai_ime_study(h, study_z.ptr));
+
+    // 学之前：南海在前
+    {
+        const raw = ai_ime_recall(h, "nh", "", 3) orelse return error.RecallFailed;
+        defer ai_ime_free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.span(raw), "\"你好\"") == null or
+            std.mem.indexOf(u8, std.mem.span(raw), "\"你好\"").? > std.mem.indexOf(u8, std.mem.span(raw), "\"南海\"").?);
+    }
+
+    try std.testing.expectEqual(@as(i32, 1), ai_ime_learn(h, "你好", 1.0));
+
+    {
+        const raw = ai_ime_recall(h, "nh", "", 3) orelse return error.RecallFailed;
+        defer ai_ime_free(raw);
+        const s = std.mem.span(raw);
+        const i_hi = std.mem.indexOf(u8, s, "\"你好\"") orelse return error.NoWord;
+        const i_nan = std.mem.indexOf(u8, s, "\"南海\"") orelse return error.NoWord;
+        try std.testing.expect(i_hi < i_nan);
+    }
 }
