@@ -20,6 +20,7 @@ const std = @import("std");
 const model = @import("model.zig");
 const seg = @import("segment.zig");
 const fsx = @import("fsx.zig");
+const learn = @import("learn.zig");
 
 pub const Entry = struct {
     word: []const u8,
@@ -79,6 +80,12 @@ pub const Stats = struct {
     materialize_ms: f64 = 0,
 };
 
+/// 连打吃到的「个人词条」：词文本 + 学习层衰减权重。
+pub const LearnedWord = struct {
+    text: []const u8,
+    w: f64,
+};
+
 pub const Dict = struct {
     arena: std.heap.ArenaAllocator,
     entries: []Entry = &.{},
@@ -95,6 +102,17 @@ pub const Dict = struct {
     /// 查表只是 300 次顺序读（几十微秒）。M2 的 dict.bin 会直接把这块落盘。
     hot: []HotEntry = &.{},
     hot_idx: []u32 = &.{},
+    /// 个人学习层（可选）。连打必须能吃到「自己纠正过的词」：
+    /// 实测真机上把「我向去北京」改成「我想去北京」后重打，仍是「我向去北京」——
+    /// 因为 compose 只查 dict.bin，学习层它压根没看。
+    learn: ?*const learn.Store = null,
+    /// 单字 → 拼音（去掉 0x00 分隔符）。学习层只记「上屏了什么词」、没记拼音
+    /// （C ABI 的 py 传的是空串），所以得把词还原成拼音串才能进连打 DP。
+    char_py: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// 纯拼音串 → 学过的词 + 衰减权重。懒惰重建：学习事件一变就整表重来，
+    /// 个人词库通常几十到几千条，重建比每次连打逐词还原拼音便宜。
+    learn_py: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(LearnedWord)) = .empty,
+    learn_indexed: usize = std.math.maxInt(usize),
     stats: Stats = .{ .entries = 0, .full_keys = 0, .initial_keys = 0, .syllables = 0, .files = 0, .bytes = 0 },
 
     pub const max_recall: usize = 300;
@@ -102,6 +120,86 @@ pub const Dict = struct {
 
     pub fn deinit(self: *Dict) void {
         self.arena.deinit();
+    }
+
+    /// 接上（或摘掉）学习层，顺手重建「拼音 → 学过的词」索引。
+    /// 重建是 eager 的：compose 只拿 `*const Dict`，不能在那儿改表；而学习事件本来
+    /// 就稀疏（一次上屏一条），重建成本（几十~几千条词 × 每字查表）随时可忽略。
+    pub fn attachLearn(self: *Dict, st: ?*const learn.Store) void {
+        self.learn = st;
+        self.rebuildLearnIndex() catch {
+            // 建不起来就退回「连打不看个人词库」的老行为，不阻塞召回。
+            self.learn_py = .empty;
+            self.learn_indexed = std.math.maxInt(usize);
+        };
+    }
+
+    /// 学习层 → 「纯拼音串 → 学过的词」。开销 = 学过的词数 × 平均字数，
+    /// 每次学词重建一次，之后每次连打都是哈希查表。
+    fn rebuildLearnIndex(self: *Dict) !void {
+        const st = self.learn orelse return;
+        const a = self.arena.allocator();
+        self.learn_py = .empty;
+        try self.ensureCharPy();
+
+        var it = st.word_w.iterator();
+        while (it.next()) |kv| {
+            const text = kv.key_ptr.*;
+            const w = kv.value_ptr.*;
+            if (w <= 0 or text.len == 0) continue;
+            const py = self.pinyinOfText(text) orelse continue;
+            const gop = try self.learn_py.getOrPut(a, py);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = py;
+                gop.value_ptr.* = .empty;
+            }
+            try gop.value_ptr.append(a, .{ .text = text, .w = w });
+        }
+        self.learn_indexed = st.count();
+    }
+
+    /// 单字 → 拼音。只建一次：遍历 7.8 万条词条，取出单字那几条的读音（去 0x00）。
+    fn ensureCharPy(self: *Dict) !void {
+        if (self.char_py.count() > 0) return;
+        const a = self.arena.allocator();
+        for (self.entries) |e| {
+            if (e.word.len > 4) continue; // 一个汉字最多 4 字节（CJK 扩展 B 也是 4），更长就是词
+            if (self.char_py.contains(e.word)) continue;
+            var buf: [32]u8 = undefined;
+            var n: usize = 0;
+            var multi = false;
+            for (e.pinyin) |ch| {
+                if (ch == 0) {
+                    multi = true; // 多音节 = 不是单字
+                    break;
+                }
+                if (n == buf.len) {
+                    multi = true;
+                    break;
+                }
+                buf[n] = ch;
+                n += 1;
+            }
+            if (multi or n == 0) continue;
+            try self.char_py.put(a, try a.dupe(u8, e.word), try a.dupe(u8, buf[0..n]));
+        }
+    }
+
+    /// 词 → 拼音串。逐字查表，有一个字查不到就放弃（宁可不进连打，也不猜读音）。
+    fn pinyinOfText(self: *Dict, text: []const u8) ?[]const u8 {
+        const a = self.arena.allocator();
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var i: usize = 0;
+        while (i < text.len) {
+            const ln = std.unicode.utf8ByteSequenceLength(text[i]) catch return null;
+            if (i + ln > text.len) return null;
+            const ch = text[i .. i + ln];
+            const py = self.char_py.get(ch) orelse return null;
+            out.appendSlice(a, py) catch return null;
+            i += ln;
+        }
+        if (out.items.len == 0) return null;
+        return out.items;
     }
 
     fn normalize(freq: f64) f64 {
@@ -919,6 +1017,10 @@ pub const Dict = struct {
         /// 作用例：`xianjiaotongdaxue` 里「西安交通大学」是 1 个 6 音节词条，
         /// 拼「先+交通+大学」是 3 个词 —— 前者 rank 很低，容易被低频拖死，靠这项拉回来。
         syl_bonus: f64 = 0.0,
+        /// 个人词条奖励：学习层权重折成 [0,1] 后乘这一项。取 3.0 是因为连打错句的
+        /// 分差通常只有 0.05~1.0（「我向去北京」vs「我想去北京」差 0.059），3.0 足以
+        /// 把用户亲手上过屏的整句顶到第一，又不至于让学一次的句子永远压住一切。
+        user_w: f64 = 3.00,
     };
     pub const seg_beam: usize = 8;
     pub const seg_max_word_syl: usize = 5;
@@ -935,6 +1037,8 @@ pub const Dict = struct {
         score: f64,
         prev: i32,
         word: u32,
+        /// 非空表示这条节点来自个人词库（文本直接从这儿取，`word` 无意义）。
+        learned: ?[]const u8 = null,
     };
 
     /// 连打：整串拼音 → 整句候选（按分数降序，同文本只留一条）。
@@ -956,6 +1060,23 @@ pub const Dict = struct {
         }
         if (n < 2) return &.{};
         const norm = norm_buf[0..n];
+
+        // 个人词库进连打：索引在 attachLearn 时已经建好，这里只读，不改表。
+        // 「整串学过」要单独处理：DP 的扩展靠「词典里有没有这个键」剪枝，而用户学过的
+        // 整句往往词典里压根没有这个键（`woxiangqubeijing` 就没有），光靠 takeLearned
+        // 永远走不到终点。所以先记下来，最后直接置顶。
+        var whole_text: ?[]const u8 = null;
+        var whole_w: f64 = 0;
+        if (self.learn) |st| {
+            if (self.learn_indexed == st.count()) {
+                if (self.learn_py.get(norm)) |list| {
+                    if (list.items.len > 0) {
+                        whole_text = list.items[0].text;
+                        whole_w = list.items[0].w;
+                    }
+                }
+            }
+        }
 
         const beam = seg_beam;
         const lists = try alloc.alloc(i32, (n + 1) * beam);
@@ -1010,7 +1131,10 @@ pub const Dict = struct {
             var bytes: usize = 0;
             while (h >= 0) {
                 const hp = pool.items[@intCast(h)];
-                if (hp.word != std.math.maxInt(u32)) {
+                if (hp.learned) |t| {
+                    words += 1;
+                    bytes += t.len;
+                } else if (hp.word != std.math.maxInt(u32)) {
                     words += 1;
                     bytes += self.entries[hp.word].word.len;
                 }
@@ -1024,7 +1148,10 @@ pub const Dict = struct {
             h = h0;
             while (h >= 0) {
                 const hp = pool.items[@intCast(h)];
-                if (hp.word != std.math.maxInt(u32)) {
+                if (hp.learned) |t| {
+                    w -= t.len;
+                    @memcpy(text[w .. w + t.len], t);
+                } else if (hp.word != std.math.maxInt(u32)) {
                     const word = self.entries[hp.word].word;
                     w -= word.len;
                     @memcpy(text[w .. w + word.len], word);
@@ -1035,6 +1162,24 @@ pub const Dict = struct {
             try seen.put(alloc, text, {});
             try out.append(alloc, .{ .text = text, .score = pool.items[@intCast(h0)].score, .words = words });
             if (out.items.len >= lim) break;
+        }
+
+        // 用户亲手选过的整句：直接置顶（同一个文本只留一条，避免候选栏重复）。
+        if (whole_text) |t| {
+            const best = if (out.items.len > 0) out.items[0].score else 0;
+            const tmp = try alloc.alloc(SentHit, out.items.len + 1);
+            tmp[0] = .{
+                .text = t,
+                .score = best - wq.user_w * @min(@as(f64, 1.0), whole_w),
+                .words = 1,
+            };
+            var k: usize = 0;
+            for (out.items) |h| {
+                if (std.mem.eql(u8, h.text, t)) continue;
+                k += 1;
+                tmp[k] = h;
+            }
+            return tmp[0 .. k + 1];
         }
 
         return out.items;
@@ -1103,8 +1248,12 @@ pub const Dict = struct {
                 const tok = self.norm[pos .. pos + len];
                 const nk = self.pushTok(klen, tok) orelse continue;
                 const key = self.key_buf[0..nk];
-                if (self.d.rangeOf(key) == 0) continue;
+                // 个人词库必须排在「词典里有没有这串」的剪枝**前面**：
+                // 用户学过的整句（如「我想去北京」）词典里多半没有同拼写词条，
+                // 先剪枝的话学过的句子永远进不了 DP —— 第一版就是这么白忙的。
+                self.takeLearned(start, pos + len, key);
 
+                if (self.d.rangeOf(key) == 0) continue;
                 self.takeWords(start, pos + len, key);
                 if (depth + 1 < seg_max_word_syl) self.expand(start, pos + len, depth + 1, nk);
             }
@@ -1137,6 +1286,41 @@ pub const Dict = struct {
                     self.wq.word_penalty;
                 self.pushHyps(from, end, it.idx, cost);
                 got += 1;
+            }
+        }
+
+        /// 个人词库：同一段拼音如果有用户自己上过屏的词，当作一条「高权重词」塞进 DP。
+        /// 这就是「选一次就翻头」的实现点 —— 走同一套 DP，所以词与句都能吃到。
+        fn takeLearned(self: *Composer, from: usize, end: usize, key: []const u8) void {
+            _ = key;
+            const st = self.d.learn orelse return;
+            // 索引没建好（或刚被标记为脏）就直接跳过：宁可这次不生效，也不拿旧索引去错配。
+            if (self.d.learn_indexed != st.count()) return;
+            if (self.d.learn_py.count() == 0) return;
+
+            // 直接用 norm 的切片：它天生是纯字母串，不用从带 0x00 的键里剥分隔符
+            // （第一版就是剥的时候把 key_buf 复用搞错，plain 老是截在一半）。
+            const plain = self.norm[from..end];
+            const list = self.d.learn_py.get(plain) orelse return;
+            for (list.items) |lw| {
+                const bw = @min(@as(f64, 1.0), lw.w);
+                const cost = -self.wq.user_w * bw - self.wq.word_penalty;
+                self.pushHypsLearned(from, end, lw.text, cost);
+            }
+        }
+
+        fn pushHypsLearned(self: *Composer, from: usize, end: usize, text: []const u8, cost: f64) void {
+            const cnt = self.counts[from];
+            var i: usize = 0;
+            while (i < cnt) : (i += 1) {
+                const hp_idx = self.lists[from * self.beam + i];
+                const base = self.pool.items[@intCast(hp_idx)].score;
+                self.insert(end, .{
+                    .score = base + cost,
+                    .prev = hp_idx,
+                    .word = std.math.maxInt(u32),
+                    .learned = text,
+                }) catch {};
             }
         }
 

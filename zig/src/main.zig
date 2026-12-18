@@ -76,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
         if (argv.len < 4) return usageErr(io, "recall 需要词典路径与拼音");
         var show: usize = 20;
         if (argv.len >= 5) show = std.fmt.parseInt(usize, argv[4], 10) catch 20;
-        try runRecall(io, gpa, arena, argv[2], argv[3], show, w);
+        try runRecall(io, gpa, arena, argv[2], argv[3], show, null, w);
     } else if (std.mem.eql(u8, cmd, "eval")) {
         if (argv.len < 4) return usageErr(io, "eval 需要词典路径与语料 TSV");
         var max_c: usize = 10;
@@ -120,8 +120,16 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "seg")) {
         if (argv.len < 4) return usageErr(io, "seg 需要词典路径与整串拼音");
         var show: usize = 10;
-        if (argv.len >= 5) show = std.fmt.parseInt(usize, argv[4], 10) catch 10;
-        try runCompose(io, gpa, arena, argv[2], argv[3], show, w);
+        var study_dir: ?[]const u8 = null;
+        var ai: usize = 4;
+        while (ai < argv.len) : (ai += 1) {
+            if (std.mem.startsWith(u8, argv[ai], "--study=")) {
+                study_dir = argv[ai]["--study=".len..];
+            } else {
+                show = std.fmt.parseInt(usize, argv[ai], 10) catch 10;
+            }
+        }
+        try runCompose(io, gpa, arena, argv[2], argv[3], show, study_dir, w);
     } else if (std.mem.eql(u8, cmd, "keys")) {
         if (argv.len < 3) return usageErr(io, "keys 需要词典路径");
         try runKeys(io, gpa, arena, argv[2], w);
@@ -729,6 +737,7 @@ fn runRecall(
     path: []const u8,
     query: []const u8,
     show: usize,
+    study_dir: ?[]const u8,
     w: *std.Io.Writer,
 ) !void {
     const d = try loadDict(io, gpa, path);
@@ -736,6 +745,16 @@ fn runRecall(
         d.deinit();
         gpa.destroy(d);
     }
+
+    // `--study=<dir>`：把个人词库接进连打，用来复现「用户选过的整句会不会翻头」。
+    var st: engine.learn.Store = undefined;
+    if (study_dir) |sd| {
+        const now_s: i64 = @intCast(@divFloor(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms), 1000));
+        st = try engine.learn.replay(gpa, io, sd, now_s, engine.learn.default_half_life_days);
+        d.attachLearn(&st);
+        try w.print("个人词库：{s}｜事件 {d}｜词 {d}\n", .{ sd, st.events, st.count() });
+    }
+    defer if (study_dir != null) st.deinit();
 
     const cands = try d.recall(arena, query);
     var store = engine.Store{};
@@ -791,6 +810,7 @@ fn runCompose(
     path: []const u8,
     query: []const u8,
     show: usize,
+    study_dir: ?[]const u8,
     w: *std.Io.Writer,
 ) !void {
     const d = try loadDict(io, gpa, path);
@@ -798,6 +818,16 @@ fn runCompose(
         d.deinit();
         gpa.destroy(d);
     }
+
+    // `--study=<dir>`：把个人词库接进连打，用来复现「用户选过的整句会不会翻头」。
+    var st: engine.learn.Store = undefined;
+    if (study_dir) |sd| {
+        const now_s: i64 = @intCast(@divFloor(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms), 1000));
+        st = try engine.learn.replay(gpa, io, sd, now_s, engine.learn.default_half_life_days);
+        d.attachLearn(&st);
+        try w.print("个人词库：{s}｜事件 {d}｜词 {d}\n", .{ sd, st.events, st.count() });
+    }
+    defer if (study_dir != null) st.deinit();
 
     const t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
     const hits = try d.compose(arena, query, show, .{});

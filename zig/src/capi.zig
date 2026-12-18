@@ -336,6 +336,8 @@ pub export fn ai_ime_study(h: ?*anyopaque, dir: ?[*:0]const u8) i32 {
         return 0;
     };
     hp.study = st;
+    // 连打也要吃个人词库：接上后 compose 才会把学过的词当高权重词条。
+    hp.dict.attachLearn(st);
     return 1;
 }
 
@@ -401,6 +403,8 @@ pub export fn ai_ime_learn(h: ?*anyopaque, word: ?[*:0]const u8, delta: f64) i32
             setErr("学习层内存更新失败", .{});
             return 0;
         };
+        // 新学一个词 → 连打索引标脏，下次 compose 重建（几毫秒，只在学词后发生一次）。
+        hp.dict.attachLearn(st);
         ok = 1;
     }
     return ok;
