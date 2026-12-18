@@ -81,14 +81,24 @@ pub fn main(init: std.process.Init) !void {
         if (argv.len < 4) return usageErr(io, "eval 需要词典路径与语料 TSV");
         var max_c: usize = 10;
         var t9 = false;
+        var seg_mode = false;
+        var seg_w = engine.SegWeights{};
         for (argv[4..]) |a| {
             if (std.mem.eql(u8, a, "--t9")) {
                 t9 = true;
+            } else if (std.mem.eql(u8, a, "--seg")) {
+                seg_mode = true;
+            } else if (std.mem.startsWith(u8, a, "--segw=")) {
+                // --segw=<syl_bonus>,<word_penalty>,<idx_w>
+                var it = std.mem.splitScalar(u8, a["--segw=".len..], ',');
+                if (it.next()) |v| seg_w.syl_bonus = std.fmt.parseFloat(f64, v) catch seg_w.syl_bonus;
+                if (it.next()) |v| seg_w.word_penalty = std.fmt.parseFloat(f64, v) catch seg_w.word_penalty;
+                if (it.next()) |v| seg_w.idx_w = std.fmt.parseFloat(f64, v) catch seg_w.idx_w;
             } else {
                 max_c = std.fmt.parseInt(usize, a, 10) catch max_c;
             }
         }
-        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, t9, w);
+        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, t9, seg_mode, seg_w, w);
     } else if (std.mem.eql(u8, cmd, "t9")) {
         if (argv.len < 4) return usageErr(io, "t9 需要词典路径与数字串（2~9）");
         var show: usize = 20;
@@ -107,6 +117,11 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "segs")) {
         if (argv.len < 4) return usageErr(io, "segs 需要词典路径与拼音");
         try runSegs(io, gpa, argv[2], argv[3], w);
+    } else if (std.mem.eql(u8, cmd, "seg")) {
+        if (argv.len < 4) return usageErr(io, "seg 需要词典路径与整串拼音");
+        var show: usize = 10;
+        if (argv.len >= 5) show = std.fmt.parseInt(usize, argv[4], 10) catch 10;
+        try runCompose(io, gpa, arena, argv[2], argv[3], show, w);
     } else if (std.mem.eql(u8, cmd, "keys")) {
         if (argv.len < 3) return usageErr(io, "keys 需要词典路径");
         try runKeys(io, gpa, arena, argv[2], w);
@@ -766,6 +781,31 @@ fn runT9(
         try w.print("{d:>3}. {s:<12} {s:<20} base={d:.4} score={d:.4} fit={d}\n", .{
             i + 1, c.text, c.pinyin, c.base_freq, c.score, c.t9_fit,
         });
+    }
+}
+
+fn runCompose(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    query: []const u8,
+    show: usize,
+    w: *std.Io.Writer,
+) !void {
+    const d = try loadDict(io, gpa, path);
+    defer {
+        d.deinit();
+        gpa.destroy(d);
+    }
+
+    const t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const hits = try d.compose(arena, query, show, .{});
+    const us_elapsed = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+
+    try w.print("连打「{s}」拼出 {d} 条整句（{d:.0} µs）\n", .{ query, hits.len, us_elapsed });
+    for (hits, 0..) |h, i| {
+        try w.print("{d:>3}. {s:<24} {d} 词  score={d:.4}\n", .{ i + 1, h.text, h.words, h.score });
     }
 }
 

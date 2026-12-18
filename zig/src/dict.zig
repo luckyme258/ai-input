@@ -390,7 +390,16 @@ pub const Dict = struct {
 
         // WO-01：一条路 → 最多 8 条路。第 0 条与老的贪心切法逐字节一致。
         var segs: seg.Segs = .{};
-        if (self.segmentationsPruned(norm, &segs) == 0) return self.initialsFallback(alloc, norm);
+        if (self.segmentationsPruned(norm, &segs) == 0) {
+            // 整串没有任何可行切法 —— 长句全落在这里，连打是唯一出路。
+            // 注意顺序：先连打、后首字母兜底，且两条都只返回**一份**所有权给调用方，
+            // 否则（先兜底再收尾复制）会漏一份分配（单测的测试分配器直接报 leak）。
+            if (norm.len >= 4) {
+                const hits = try self.compose(alloc, norm, 8, .{});
+                if (hits.len > 0) return self.sentCandidates(alloc, hits, &.{});
+            }
+            return self.initialsFallback(alloc, norm);
+        }
 
         var key_buf: [160]u8 = undefined;
         var ext_buf: [162]u8 = undefined;
@@ -477,7 +486,10 @@ pub const Dict = struct {
             }
         }.lt);
 
-        return try alloc.dupe(model.Candidate, acc[0..acc_n]);
+        // 连打并进主召回。触发条件很保守：**只有整串没有「完全匹配」的词条时才补**。
+        // 反过来试过"无条件前置整句"，26 键从 82.6% 崩到 41.3%：`weixin` 会被
+        // 「为+新」这种高频单字串抢在「微信」前面 —— 有准确的整词时根本不该让整句插队。
+        return self.finishWithCompose(alloc, norm, acc[0..acc_n]);
     }
 
     /// 首字母兜底：全拼（任意切法）0 命中时的最后一级。
@@ -500,6 +512,59 @@ pub const Dict = struct {
             }
         }.lt);
         return try alloc.dupe(model.Candidate, tmp[0..m]);
+    }
+
+    /// 召回收尾：整串**没有**「完全匹配」词条时，补上连打出来的整句并排在最前。
+    /// 有 exact 命中就原样返回（原因见 recall 里的注释：否则 `weixin` 会被「为+新」抢走）。
+    /// 整句候选的 base 用 1.0−0.05·i 递减：只是占位，保证几条整句之间的先后不被 rank 洗掉。
+    fn finishWithCompose(
+        self: *const Dict,
+        alloc: std.mem.Allocator,
+        norm: []const u8,
+        cands: []const model.Candidate,
+    ) ![]model.Candidate {
+        for (cands) |c| {
+            if (c.exact) return try alloc.dupe(model.Candidate, cands);
+        }
+        if (norm.len < 4) return try alloc.dupe(model.Candidate, cands);
+
+        const hits = try self.compose(alloc, norm, 8, .{});
+        if (hits.len == 0) return try alloc.dupe(model.Candidate, cands);
+        return self.sentCandidates(alloc, hits, cands);
+    }
+
+    /// 把连打整句候选前置，和已有候选按文本去重后合成一张新表。
+    /// `extra` 是调用方持有的栈上切片，所以这里一律复制、返回的**永远是新分配**。
+    fn sentCandidates(
+        self: *const Dict,
+        alloc: std.mem.Allocator,
+        hits: []const SentHit,
+        extra: []const model.Candidate,
+    ) ![]model.Candidate {
+        _ = self;
+        const cands = extra;
+        const out = try alloc.alloc(model.Candidate, hits.len + cands.len);
+        var k: usize = 0;
+        for (hits, 0..) |h, i| {
+            var dup = false;
+            for (cands) |c| {
+                if (std.mem.eql(u8, c.text, h.text)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            out[k] = .{
+                .text = h.text,
+                .pinyin = "",
+                .base_freq = 1.0 - 0.05 * @as(f64, @floatFromInt(i)),
+                .exact = true,
+                .seg = 255,
+            };
+            k += 1;
+        }
+        @memcpy(out[k .. k + cands.len], cands);
+        return out[0 .. k + cands.len];
     }
 
     /// 带「前缀存在性」剪枝的切法枚举（P2）。
@@ -824,6 +889,267 @@ pub const Dict = struct {
         return std.sort.lowerBound(KeyItem, self.full, hi, cmpProbe) -
             std.sort.lowerBound(KeyItem, self.full, lo, cmpProbe);
     }
+
+    // ---------------- 整句组合（连打） ----------------
+    //
+    // 病根：recall() 把整串拼音当「一个词的前缀」查，`woxiangqubeijing` 只有在词典里
+    // 存在同拼写词条时才命中，句子必然空候选（实测 109 条语料里 8 条错例全属此类）。
+    // 这一层把整串切成「词序列」，每段都要求词典里有**完全同拼音**的词条，再把词拼回整句。
+    //
+    // 打分：score(词) = base_w·log10(base+0.02) − idx_w·log10(1+idx) − word_penalty
+    //   · base 抓常用度，但被 min(1, f/10000) 截断，并列极多；
+    //   · idx 是 common-mit 的原始行序（≈词频降序），补上 base 丢掉的分辨率；
+    //   · word_penalty 让同文本下少切几刀，避免把词拆成一堆单字。
+    // 每个位置保留 beam 条最佳前缀，最后按分数取前 limit 条整句（同文本去重）。
+
+    pub const SegWeights = struct {
+        /// 词条序当语言模型的秩：score = −log10(idx + 10)。common-mit 是**词频降序**排的，
+        /// 所以 idx 就是频秩，用它能得到「词的概率」而不是被截断的 base。
+        /// 这一步是整活的关键：base 被 min(1,f/10000) 压平后，单字（真实频次极高）
+        /// 恒等于 1.0，而「手机」这类词只有 0.3 —— 于是「手+机」的总分永远高过「手机」，
+        /// 连打必然输出「手及」。改用频秩后，词的联合概率自然压过单字串。
+        idx_w: f64 = 1.0,
+        /// 保留 base 项便于对比实验（默认关，见上）。
+        base_w: f64 = 0.0,
+        /// 每多切一刀的固定罚分（默认 0：语言模型自己会罚，额外罚会过度合并）。
+        word_penalty: f64 = 0.90,
+        /// 秩的平滑常数：避免 idx=0 时无限大，也压低「了/是」这类超高频单字的支配力。
+        rank_smooth: f64 = 10.0,
+        /// 每音节给的整词奖励：一个词被词典收成整体、且音节越多，越像固定搭配。
+        /// 作用例：`xianjiaotongdaxue` 里「西安交通大学」是 1 个 6 音节词条，
+        /// 拼「先+交通+大学」是 3 个词 —— 前者 rank 很低，容易被低频拖死，靠这项拉回来。
+        syl_bonus: f64 = 0.0,
+    };
+    pub const seg_beam: usize = 8;
+    pub const seg_max_word_syl: usize = 5;
+    pub const seg_max_homophones: usize = 3;
+    pub const seg_max_nodes: usize = 60000;
+
+    pub const SentHit = struct {
+        text: []const u8,
+        score: f64,
+        words: u32,
+    };
+
+    const Hyp = struct {
+        score: f64,
+        prev: i32,
+        word: u32,
+    };
+
+    /// 连打：整串拼音 → 整句候选（按分数降序，同文本只留一条）。
+    pub fn compose(
+        self: *const Dict,
+        alloc: std.mem.Allocator,
+        raw: []const u8,
+        limit: usize,
+        wq: SegWeights,
+    ) ![]SentHit {
+        var norm_buf: [128]u8 = undefined;
+        var n: usize = 0;
+        for (raw) |ch| {
+            if (ch == ' ' or ch == '\'' or ch == '\t' or ch == '\r' or ch == '\n') continue;
+            if (ch < 0x21 or ch > 0x7e) return &.{};
+            if (n == norm_buf.len) return &.{};
+            norm_buf[n] = std.ascii.toLower(ch);
+            n += 1;
+        }
+        if (n < 2) return &.{};
+        const norm = norm_buf[0..n];
+
+        const beam = seg_beam;
+        const lists = try alloc.alloc(i32, (n + 1) * beam);
+        @memset(lists, -1);
+        const counts = try alloc.alloc(u8, n + 1);
+        @memset(counts, 0);
+
+        var pool: std.ArrayListUnmanaged(Hyp) = .empty;
+        try pool.append(alloc, .{ .score = 0, .prev = -1, .word = std.math.maxInt(u32) });
+        lists[0] = 0;
+        counts[0] = 1;
+
+        var c = Composer{
+            .d = self,
+            .norm = norm,
+            .wq = wq,
+            .lists = lists,
+            .counts = counts,
+            .beam = beam,
+            .pool = &pool,
+            .alloc = alloc,
+        };
+        c.run();
+
+        const src = lists[n * beam ..][0..counts[n]];
+        if (src.len == 0) return &.{};
+
+        // beam 最多 8 条：插入排序
+        var idxs: [seg_beam]i32 = undefined;
+        var m: usize = 0;
+        for (src) |h| {
+            idxs[m] = h;
+            m += 1;
+        }
+        var i: usize = 1;
+        while (i < m) : (i += 1) {
+            const x = idxs[i];
+            var j = i;
+            while (j > 0 and pool.items[@intCast(idxs[j - 1])].score < pool.items[@intCast(x)].score) : (j -= 1) {
+                idxs[j] = idxs[j - 1];
+            }
+            idxs[j] = x;
+        }
+
+        const lim = if (limit == 0) 10 else @min(limit, seg_beam);
+        var out: std.ArrayListUnmanaged(SentHit) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+
+        for (idxs[0..m]) |h0| {
+            var h = h0;
+            var words: u32 = 0;
+            var bytes: usize = 0;
+            while (h >= 0) {
+                const hp = pool.items[@intCast(h)];
+                if (hp.word != std.math.maxInt(u32)) {
+                    words += 1;
+                    bytes += self.entries[hp.word].word.len;
+                }
+                h = hp.prev;
+            }
+            if (bytes == 0) continue;
+
+            // 倒着走一遍把词填进缓冲（链是「最后一段 → 根」，所以从尾部往前写）
+            const text = try alloc.alloc(u8, bytes);
+            var w: usize = bytes;
+            h = h0;
+            while (h >= 0) {
+                const hp = pool.items[@intCast(h)];
+                if (hp.word != std.math.maxInt(u32)) {
+                    const word = self.entries[hp.word].word;
+                    w -= word.len;
+                    @memcpy(text[w .. w + word.len], word);
+                }
+                h = hp.prev;
+            }
+            if (seen.contains(text)) continue;
+            try seen.put(alloc, text, {});
+            try out.append(alloc, .{ .text = text, .score = pool.items[@intCast(h0)].score, .words = words });
+            if (out.items.len >= lim) break;
+        }
+
+        return out.items;
+    }
+
+    const Composer = struct {
+        d: *const Dict,
+        norm: []const u8,
+        wq: SegWeights,
+        lists: []i32,
+        counts: []u8,
+        beam: usize,
+        pool: *std.ArrayListUnmanaged(Hyp),
+        alloc: std.mem.Allocator,
+        key_buf: [96]u8 = undefined,
+        nodes: usize = 0,
+
+        fn insert(self: *Composer, pos: usize, h: Hyp) !void {
+            const cap = self.beam;
+            const cnt = self.counts[pos];
+            const arr = self.lists[pos * cap ..][0..cap];
+
+            var idx: usize = 0;
+            while (idx < cnt and self.pool.items[@intCast(arr[idx])].score >= h.score) : (idx += 1) {}
+            if (idx >= cap) return;
+
+            const hidx: i32 = @intCast(self.pool.items.len);
+            try self.pool.append(self.alloc, h);
+
+            var k: usize = if (cnt < cap) cnt else cap - 1;
+            while (k > idx) : (k -= 1) arr[k] = arr[k - 1];
+            arr[idx] = hidx;
+            if (cnt < cap) self.counts[pos] = cnt + 1;
+        }
+
+        fn run(self: *Composer) void {
+            var pos: usize = 0;
+            while (pos < self.norm.len) : (pos += 1) {
+                if (self.counts[pos] == 0) continue;
+                self.expand(pos, pos, 0, 0);
+            }
+        }
+
+        fn pushTok(self: *Composer, klen: usize, tok: []const u8) ?usize {
+            const sep: usize = if (klen == 0) 0 else 1;
+            const need = klen + sep + tok.len;
+            if (need > self.key_buf.len) return null;
+            if (sep == 1) self.key_buf[klen] = 0;
+            @memcpy(self.key_buf[klen + sep .. need], tok);
+            return need;
+        }
+
+        /// 从 start 开始拼一个词，pos 是当前看到的位置；每加一个音节就试一次完全同拼音匹配，
+        /// 只有键上还有命中才继续加音节（词越长越省）。
+        /// `start` 必须保持为「这个词的起点」：递归里不能改成 pos，否则会把前面几个音节
+        /// 一起算进同一个词的键里，拼出「被+北京」这种跨音节重叠的鬼句子（已踩过）。
+        fn expand(self: *Composer, start: usize, pos: usize, depth: usize, klen: usize) void {
+            if (self.nodes >= seg_max_nodes) return;
+            self.nodes += 1;
+
+            var lens: [seg.max_syllable_len]usize = undefined;
+            const nl = seg.lengthsAt(self.norm, pos, self.d.syllables(), &lens);
+            if (nl == 0) return;
+
+            for (lens[0..nl]) |len| {
+                const tok = self.norm[pos .. pos + len];
+                const nk = self.pushTok(klen, tok) orelse continue;
+                const key = self.key_buf[0..nk];
+                if (self.d.rangeOf(key) == 0) continue;
+
+                self.takeWords(start, pos + len, key);
+                if (depth + 1 < seg_max_word_syl) self.expand(start, pos + len, depth + 1, nk);
+            }
+        }
+
+        fn takeWords(self: *Composer, from: usize, end: usize, key: []const u8) void {
+            if (key.len + 1 > 96) return;
+            var ext: [96]u8 = undefined;
+            @memcpy(ext[0..key.len], key);
+            ext[key.len] = 0xFF;
+            const ext_s = ext[0 .. key.len + 1];
+
+            const lo = std.sort.lowerBound(KeyItem, self.d.full, Probe{ .pfx = packPfx(key), .key = key }, cmpProbe);
+            const hi = std.sort.lowerBound(KeyItem, self.d.full, Probe{ .pfx = packPfx(ext_s), .key = ext_s }, cmpProbe);
+
+            var got: usize = 0;
+            var i = lo;
+            var syls: usize = 1;
+            for (key) |ch| {
+                if (ch == 0) syls += 1;
+            }
+            while (i < hi and got < seg_max_homophones) : (i += 1) {
+                const it = self.d.full[i];
+                if (it.key.len != key.len) break; // 同拼音区已过，后面是更长词
+                const e = self.d.entries[it.idx];
+                const rank = @as(f64, @floatFromInt(it.idx)) + self.wq.rank_smooth;
+                const cost = self.wq.idx_w * -std.math.log10(rank) +
+                    self.wq.base_w * std.math.log10(e.base + 0.02) +
+                    self.wq.syl_bonus * @as(f64, @floatFromInt(syls)) -
+                    self.wq.word_penalty;
+                self.pushHyps(from, end, it.idx, cost);
+                got += 1;
+            }
+        }
+
+        fn pushHyps(self: *Composer, from: usize, end: usize, word: u32, cost: f64) void {
+            const cnt = self.counts[from];
+            var i: usize = 0;
+            while (i < cnt) : (i += 1) {
+                const hp_idx = self.lists[from * self.beam + i];
+                const base = self.pool.items[@intCast(hp_idx)].score;
+                self.insert(end, .{ .score = base + cost, .prev = hp_idx, .word = word }) catch {};
+            }
+        }
+    };
 };
 
 /// trim + 小写（仅 ASCII）。返回 null 表示含非法字符或过长。

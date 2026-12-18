@@ -17,6 +17,7 @@ pub const fsx = @import("fsx.zig");
 pub const Candidate = model.Candidate;
 pub const InputContext = model.InputContext;
 pub const Dict = dict.Dict;
+pub const SegWeights = dict.Dict.SegWeights;
 pub const Store = rank.Store;
 pub const Profile = profile.Profile;
 /// 预编译词典：`packDict` 把已加载的词典写成 dict.bin，`open` 自动识别 bin / TSV / 目录。

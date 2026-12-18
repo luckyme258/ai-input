@@ -81,6 +81,8 @@ pub fn run(
     corpus_path: []const u8,
     max_c: usize,
     t9: bool,
+    seg: bool,
+    seg_w: engine.SegWeights,
     w: *std.Io.Writer,
 ) !void {
     const t_load0 = nowNs(io);
@@ -151,13 +153,32 @@ pub fn run(
             try d.recall(scratch, py);
         var store = engine.Store{};
         engine.rank.rank(cands, .{ .previous = prev_buf[0..prev_n] }, &store, if (t9) .{ .t9_fit = 2.0 } else .{});
+
+        // 候选文本池：`--seg` 时先走连打组合；组合不出整句（比如输入是简拼 `tq`）
+        // 就退回原来的召回+排序，保证同一份语料两种模式可比。
+        var texts: [64][]const u8 = undefined;
+        var n_texts: usize = 0;
+        if (seg and !t9) {
+            const hits = try d.compose(scratch, py, max_c, seg_w);
+            for (hits) |h| {
+                if (n_texts == texts.len) break;
+                texts[n_texts] = h.text;
+                n_texts += 1;
+            }
+        }
+        if (n_texts == 0) {
+            const n0 = @min(cands.len, texts.len);
+            for (cands[0..n0], 0..) |c, i| texts[i] = c.text;
+            n_texts = n0;
+        }
+
         const t1 = nowNs(io);
         try lat.append(gpa, msOf(t1 - t0));
 
-        const n = @min(cands.len, max_c);
+        const n = @min(n_texts, max_c);
         var hit_at: ?usize = null;
-        for (cands[0..n], 0..) |c, i| {
-            if (std.mem.eql(u8, c.text, exp)) {
+        for (texts[0..n], 0..) |tx, i| {
+            if (std.mem.eql(u8, tx, exp)) {
                 hit_at = i;
                 break;
             }
@@ -169,7 +190,7 @@ pub fn run(
 
         total += 1;
         chars_sum += chars;
-        if (cands.len == 0) empty_n += 1;
+        if (n_texts == 0) empty_n += 1;
         if (hit_at) |i| {
             if (i == 0) top1 += 1;
             mrr_sum += 1.0 / @as(f64, @floatFromInt(i + 1));
@@ -180,7 +201,7 @@ pub fn run(
                 miss_shown += 1;
                 var mbuf: [256]u8 = undefined;
                 const line_out = try std.fmt.bufPrint(&mbuf, "  x {s:<22} 期望「{s}」-> 实际「{s}」\n", .{
-                    py, exp, if (cands.len > 0) cands[0].text else "（空）",
+                    py, exp, if (n_texts > 0) texts[0] else "（空）",
                 });
                 try misses.appendSlice(gpa, line_out);
             }
@@ -200,7 +221,7 @@ pub fn run(
         }
         b.?.total += 1;
         b.?.chars += chars;
-        if (cands.len == 0) b.?.empty += 1;
+        if (n_texts == 0) b.?.empty += 1;
         if (hit_at) |i| {
             if (i == 0) b.?.top1 += 1;
             b.?.mrr += 1.0 / @as(f64, @floatFromInt(i + 1));
@@ -232,7 +253,7 @@ pub fn run(
         \\
     , .{
         corpus_path,
-        if (t9) "九宫格（同一语料压成 2~9）" else "全拼",
+        if (t9) "九宫格（同一语料压成 2~9）" else if (seg) "全拼 + 连打组合" else "全拼",
         d.stats.entries,          load_ms,
         total,                    max_c,
         pct(top1, total),         top1, total,

@@ -2,3 +2,7 @@
 # learn.zig 单测的分片只应落在临时目录；这条兜底防再次误提交
 /zig/**/study-*.tsv
 zig/zig-out-android/
+
+# 词频实验（三源融合）：整目录不入库。原始语料约 178 MB，实验结论是负收益，
+# 留着只会让 clone 变重；脚本与数字见 docs 里的记录。
+/eval/freq/

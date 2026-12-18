@@ -1,6 +1,8 @@
 # ai-input 离线评测语料（26 键全拼）
 # 四列：pinyin <TAB> expected <TAB> prev(用|分隔，可空) <TAB> tag
-# 说明：词级样本用来看"召回+排序";长句样本故意保留，用来量化"整句输入不支持"的缺口。
+# 说明：词级样本用来看"召回+排序"；长句样本原本用来量化"整句输入不支持"的缺口，
+#       该缺口已由 dict.compose（连打组合，`aiime eval --seg`）补上，长句保留作回归集。
+# 自检：python eval/corpus_check.py eval/corpus-26.tsv —— 校验每条拼音能否拼出期望文本。
 # 这是 P1 的第一版基线语料，后续必须换成 deepkey 埋点反推的真实分布。
 
 # ---- 单字 ----
@@ -123,7 +125,7 @@ jintiantianqizenmeyang	今天天气怎么样		长句
 woxiangqubeijing	我想去北京		长句
 zhegeshoujizhendehenhao	这个手机真的很好		长句
 mingtianwomenyiqiqu	明天我们一起去		长句
-nizaiganmeshenme	你在干什么呢		长句
-zhegedongxiduoqianshaoqian	这个东西多少钱		长句
+nizaiganshenmene	你在干什么呢		长句
+zhegedongxiduoshaoqian	这个东西多少钱		长句
 wojuedezhegefanganbukeyi	我觉得这个方案不可以		长句
 qingbangwokanyixia	请帮我看一下		长句
