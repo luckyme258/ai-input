@@ -26,6 +26,11 @@ pub const Weights = struct {
     context: f64 = 1.5,
     recent: f64 = 0.8,
     model: f64 = 1.0,
+    /// 九宫格贴合度的分值刻度（**只有 T9 调用点传非 0**，26 键恒为 0 = 完全关闭）。
+    /// 打分项是 `t9_fit / (1 + fit)`：fit=0 → +t9_fit，fit=1 → 一半，fit=2 → 三分之一……
+    /// 取 2.0 的理由：一个 fit 台阶至少值 1.0，比 base 的整个 0~1 区间还大，
+    /// 所以「键数刚好读完」永远压过「base 恰好是 1.0」，但学习分（连选几次到 1.2+）仍能翻过来。
+    t9_fit: f64 = 0,
 };
 
 /// 个人记忆存储。`profile == null` 等价于「还没学习过任何东西」的零值行为，
@@ -92,6 +97,13 @@ pub fn rank(
         score += weights.context * context_score;
 
         if (containsWord(ctx.recent, c.text)) score += weights.recent;
+
+        // 九宫格：按键数与拼音长度的贴合度参与打分，而不是只排顺序——
+        // 只排顺序会被后面的稳定排序按 base 重新洗掉（426 实测：告诉 base=1.0 又把 刚 压回去）。
+        if (weights.t9_fit != 0) {
+            const fit = @as(f64, @floatFromInt(c.t9_fit));
+            score += weights.t9_fit / (1.0 + fit);
+        }
 
         c.score = score;
     }

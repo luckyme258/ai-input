@@ -50,6 +50,29 @@ fn pct(part: usize, total: usize) f64 {
     return @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(total)) * 100.0;
 }
 
+/// 拼音 → 数字键串（a-z→2~9，丢空格与隔音符），把同一份语料改写成九宫格查询。
+/// 两类查询共用同一套期望文本，所以 top-1 / MRR 可以直接横向对比。
+fn digitsOf(py: []const u8, out: []u8) []const u8 {
+    var n: usize = 0;
+    for (py) |ch| {
+        const d: u8 = switch (ch) {
+            'a', 'b', 'c' => '2',
+            'd', 'e', 'f' => '3',
+            'g', 'h', 'i' => '4',
+            'j', 'k', 'l' => '5',
+            'm', 'n', 'o' => '6',
+            'p', 'q', 'r', 's' => '7',
+            't', 'u', 'v' => '8',
+            'w', 'x', 'y', 'z' => '9',
+            else => continue,
+        };
+        if (n == out.len) break;
+        out[n] = d;
+        n += 1;
+    }
+    return out[0..n];
+}
+
 pub fn run(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -57,6 +80,7 @@ pub fn run(
     dict_path: []const u8,
     corpus_path: []const u8,
     max_c: usize,
+    t9: bool,
     w: *std.Io.Writer,
 ) !void {
     const t_load0 = nowNs(io);
@@ -118,9 +142,15 @@ pub fn run(
         const scratch = sa.allocator();
 
         const t0 = nowNs(io);
-        const cands = try d.recall(scratch, py);
+        var dbuf: [128]u8 = undefined;
+        const query = if (t9) digitsOf(py, &dbuf) else py;
+        if (query.len == 0) continue;
+        const cands = if (t9)
+            try d.recallT9(scratch, query, 0)
+        else
+            try d.recall(scratch, py);
         var store = engine.Store{};
-        engine.rank.rank(cands, .{ .previous = prev_buf[0..prev_n] }, &store, .{});
+        engine.rank.rank(cands, .{ .previous = prev_buf[0..prev_n] }, &store, if (t9) .{ .t9_fit = 2.0 } else .{});
         const t1 = nowNs(io);
         try lat.append(gpa, msOf(t1 - t0));
 
@@ -135,7 +165,7 @@ pub fn run(
 
         const chars = std.unicode.utf8CountCodepoints(exp) catch exp.len;
         const sel: usize = if (hit_at) |i| (if (i == 0) 0 else i / per_screen + 1) else 0;
-        const keys: usize = py.len + sel;
+        const keys: usize = query.len + sel;
 
         total += 1;
         chars_sum += chars;
@@ -145,7 +175,7 @@ pub fn run(
             mrr_sum += 1.0 / @as(f64, @floatFromInt(i + 1));
             keys_sum += keys;
         } else {
-            keys_sum += py.len + (n / per_screen + 1);
+            keys_sum += query.len + (n / per_screen + 1);
             if (miss_shown < max_miss_report) {
                 miss_shown += 1;
                 var mbuf: [256]u8 = undefined;
@@ -176,7 +206,7 @@ pub fn run(
             b.?.mrr += 1.0 / @as(f64, @floatFromInt(i + 1));
             b.?.keys += keys;
         } else {
-            b.?.keys += py.len + (n / per_screen + 1);
+            b.?.keys += query.len + (n / per_screen + 1);
         }
     }
 
@@ -191,7 +221,7 @@ pub fn run(
 
     try w.print(
         \\
-        \\== 评测 == {s}
+        \\== 评测 == {s}   模式 {s}
         \\词典 {d} 词条 / 加载 {d:.2} ms / 语料 {d} 条 / 候选上限 {d}
         \\
         \\top-1        {d:.1}%   ({d}/{d})
@@ -202,6 +232,7 @@ pub fn run(
         \\
     , .{
         corpus_path,
+        if (t9) "九宫格（同一语料压成 2~9）" else "全拼",
         d.stats.entries,          load_ms,
         total,                    max_c,
         pct(top1, total),         top1, total,

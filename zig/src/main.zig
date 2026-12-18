@@ -80,8 +80,15 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "eval")) {
         if (argv.len < 4) return usageErr(io, "eval 需要词典路径与语料 TSV");
         var max_c: usize = 10;
-        if (argv.len >= 5) max_c = std.fmt.parseInt(usize, argv[4], 10) catch 10;
-        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, w);
+        var t9 = false;
+        for (argv[4..]) |a| {
+            if (std.mem.eql(u8, a, "--t9")) {
+                t9 = true;
+            } else {
+                max_c = std.fmt.parseInt(usize, a, 10) catch max_c;
+            }
+        }
+        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, t9, w);
     } else if (std.mem.eql(u8, cmd, "t9")) {
         if (argv.len < 4) return usageErr(io, "t9 需要词典路径与数字串（2~9）");
         var show: usize = 20;
@@ -748,7 +755,7 @@ fn runT9(
     const recall_us = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
     t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
     var store = engine.Store{};
-    engine.rank.rank(cands, .{}, &store, .{});
+    engine.rank.rank(cands, .{}, &store, .{ .t9_fit = 2.0 });
     const rank_us = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
 
     try w.print("T9 查询「{s}」命中 {d} 条（召回 {d:.0} µs / 排序 {d:.0} µs，数字键 {d} 条）\n", .{
@@ -756,8 +763,8 @@ fn runT9(
     });
     const n = @min(cands.len, show);
     for (cands[0..n], 0..) |c, i| {
-        try w.print("{d:>3}. {s:<12} {s:<20} base={d:.4} score={d:.4}\n", .{
-            i + 1, c.text, c.pinyin, c.base_freq, c.score,
+        try w.print("{d:>3}. {s:<12} {s:<20} base={d:.4} score={d:.4} fit={d}\n", .{
+            i + 1, c.text, c.pinyin, c.base_freq, c.score, c.t9_fit,
         });
     }
 }

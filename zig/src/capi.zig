@@ -152,7 +152,7 @@ fn recallHitsT9(hp: *Handle, a: std.mem.Allocator, q: []const u8, prev: ?[*:0]co
     var prev_buf: [8][]const u8 = undefined;
     const prev_words = if (prev) |p| splitPrev(&prev_buf, std.mem.span(p)) else &[_][]const u8{};
     var store = engine.Store{ .profile = hp.prof, .learn = hp.study };
-    engine.rank.rank(cands, .{ .previous = prev_words }, &store, .{});
+    engine.rank.rank(cands, .{ .previous = prev_words }, &store, .{ .t9_fit = 2.0 });
     return cands;
 }
 

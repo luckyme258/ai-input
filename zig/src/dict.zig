@@ -333,7 +333,49 @@ pub const Dict = struct {
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         const m = self.collectTopK(self.t9, key, ext_buf[0 .. key.len + 1], tmp[0..k], &seen, fba.allocator());
         if (m == 0) return &.{};
+        orderT9(tmp[0..m], key.len);
         return try alloc.dupe(model.Candidate, tmp[0..m]);
+    }
+
+    /// 九宫格专用排序：先比「音长与键数的贴合度」，再退回全局规则。
+    ///
+    /// 为什么需要它：数字键丢掉了字母信息，`426` 会同时命中 hao(3 字母)、gan(3)、
+    /// gang(4)、gao su(6)。词典里绝大多数词 baseFreq 被归一化成 1.0，全局 `better()`
+    /// 只能靠「词长 → 词条下标」兜底，于是 3 个键会先把 6 字母的「告诉」排进前排。
+    /// 用「候选拼音字母数 vs 已敲键数」的差值当第一排序键：差值 0 表示这一串按键
+    /// 刚好把一个音读完，符合用户「按几下出几个音」的直觉，且完全由数据算出，不猜词频。
+    fn t9Fit(pinyin: []const u8, key_len: usize) usize {
+        var letters: usize = 0;
+        for (pinyin) |ch| {
+            if (ch >= 'a' and ch <= 'z') letters += 1;
+        }
+        return if (letters > key_len) letters - key_len else key_len - letters;
+    }
+
+    fn betterT9(key_len: usize, a: model.Candidate, b: model.Candidate) bool {
+        const fa = Dict.t9Fit(a.pinyin, key_len);
+        const fb = Dict.t9Fit(b.pinyin, key_len);
+        if (fa != fb) return fa < fb;
+        if (a.base_freq != b.base_freq) return a.base_freq > b.base_freq;
+        const ca = std.unicode.utf8CountCodepoints(a.text) catch a.text.len;
+        const cb = std.unicode.utf8CountCodepoints(b.text) catch b.text.len;
+        if (ca != cb) return ca < cb;
+        return a.idx < b.idx;
+    }
+
+    /// 定长 top-300 上的插入排序，K 很小，直接原地做。
+    fn orderT9(items: []model.Candidate, key_len: usize) void {
+        // 先给每条打上贴合度：rank 要靠它进分数，光排顺序会被 base 洗回来。
+        for (items) |*c| c.t9_fit = @intCast(Dict.t9Fit(c.pinyin, key_len));
+        var i: usize = 1;
+        while (i < items.len) : (i += 1) {
+            const x = items[i];
+            var j = i;
+            while (j > 0 and Dict.betterT9(key_len, x, items[j - 1])) : (j -= 1) {
+                items[j] = items[j - 1];
+            }
+            items[j] = x;
+        }
     }
 
     /// 召回。返回的切片由 `alloc` 持有（调用方通常给 arena）。
