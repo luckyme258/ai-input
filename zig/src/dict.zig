@@ -156,6 +156,16 @@ pub const Dict = struct {
             try gop.value_ptr.append(a, .{ .text = text, .w = w });
         }
         self.learn_indexed = st.count();
+
+        // 同一串拼音可能学过多个词（比如先错后对）：按权重降序，[0] 就是最该置顶的那条。
+        var vit = self.learn_py.valueIterator();
+        while (vit.next()) |list| {
+            std.sort.pdq(LearnedWord, list.items, {}, struct {
+                fn gt(_: void, x: LearnedWord, y: LearnedWord) bool {
+                    return x.w > y.w;
+                }
+            }.gt);
+        }
     }
 
     /// 单字 → 拼音。只建一次：遍历 7.8 万条词条，取出单字那几条的读音（去 0x00）。
