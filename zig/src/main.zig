@@ -9,6 +9,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const eval = @import("eval.zig");
+const fsx = engine.fsx;
 
 const default_queries = [_][]const u8{
     "a",   "n",     "ni",   "nihao",   "nihaoma", "shijie",
@@ -44,6 +45,8 @@ const usage =
     \\  aiime learn  <学习目录> <词> <拼音> [上文词]          追加一条学习事件（按 UTC 天分片）
     \\  aiime lstat  <学习目录> [now_ts]                     重放日志、按半衰期算权重并打印前 10
     \\  aiime rerank <词典> <拼音> <学习目录> [上文词]        带学习层的召回排序（验证上浮）
+    \\  aiime bencharr <词典> [每键轮数]                     召回 + JSON 出口 vs 结构体数组出口的耗时
+    \\  aiime env    [词典]                             自检：内核版本 / 裸 IO 是否可用 / 词典能否读
     \\
 ;
 
@@ -114,6 +117,15 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "learn")) {
         if (argv.len < 4) return usageErr(io, "learn 需要 学习目录 / 词 / 拼音 [上文词]");
         try runLearn(io, arena, argv[2], argv[3], if (argv.len >= 5) argv[4] else "", if (argv.len >= 6) argv[5] else "", w);
+    } else if (std.mem.eql(u8, cmd, "env")) {
+        try runEnv(io, gpa, if (argv.len >= 3) argv[2] else null, w);
+    } else if (std.mem.eql(u8, cmd, "bencharr")) {
+        if (argv.len < 3) return usageErr(io, "bencharr 需要词典路径 [每键轮数]");
+        const iters = if (argv.len >= 4)
+            (std.fmt.parseInt(usize, argv[3], 10) catch return usageErr(io, "轮数不是数字"))
+        else
+            50;
+        try runBenchArr(io, gpa, argv[2], iters, w);
     } else if (std.mem.eql(u8, cmd, "lstat")) {
         if (argv.len < 3) return usageErr(io, "lstat 需要学习目录 [now_ts]");
         try runLStat(io, gpa, argv[2], if (argv.len >= 4) argv[3] else null, w);
@@ -297,7 +309,7 @@ fn runProfile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, w: *std.Io.W
 }
 
 fn runDump(io: std.Io, arena: std.mem.Allocator, path: []const u8, table: []const u8, w: *std.Io.Writer) !void {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 << 20));
+    const bytes = try fsx.readAll(io, arena, path, 256 << 20);
     const db = try engine.sqlite_ro.Db.open(arena, bytes);
     const root = (try db.tableRoot(table)) orelse {
         try usageErr(io, "库里没有这张表");
@@ -837,4 +849,158 @@ fn runKeys(
             prefix, cands.len, head, us(t1 - t0),
         });
     }
+}
+
+
+/// `bencharr`：同一个键，三条路的耗时对照 ——
+///   ① 召回+排序（引擎本体）② 拼 JSON（旧出口）③ 装结构体数组（新出口）。
+/// 目的：给"安卓每次按键要不要走 JSON"一个可复现的数字，而不是拍脑袋。
+/// 安卓真机直接跑这个子命令（交叉编译后 adb push），PC 与手机的差就一眼可见。
+fn runBenchArr(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    iters: usize,
+    w: *std.Io.Writer,
+) !void {
+    const d = try loadDict(io, gpa, path);
+    defer {
+        d.deinit();
+        gpa.destroy(d);
+    }
+
+    var store = engine.Store{};
+
+    // 键集合：短的（单/双音节，最常按）与长的（整句）都要有，避免只测好走的路。
+    const keys = [_][]const u8{
+        "n",   "ni",    "nh",   "nihao", "xian",   "cs",
+        "sj",  "zhong", "shijie", "nihaoma", "ceshi", "shurufa",
+        "xianjiaotongdaxue", "woxiangqubeijing",
+    };
+
+    var r1 = std.ArrayListUnmanaged(i96).empty; // 召回+排序
+    var r2 = std.ArrayListUnmanaged(i96).empty; // JSON
+    var r3 = std.ArrayListUnmanaged(i96).empty; // 数组
+    defer r1.deinit(gpa);
+    defer r2.deinit(gpa);
+    defer r3.deinit(gpa);
+
+    try w.print("bencharr｜词典 {d} 词条｜每键 {d} 轮｜键 {d} 个\n\n", .{ d.entries.len, iters, keys.len });
+    try w.writeAll("键              条数   召回+排序µs   JSONµs    数组µs   JSON/数组\n");
+    try w.writeAll("---------------------------------------------------------------\n");
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    for (keys) |q| {
+        var last_count: usize = 0;
+        var q1: i96 = 0;
+        var q2: i96 = 0;
+        var q3: i96 = 0;
+
+        for (0..iters) |_| {
+            _ = arena.reset(.retain_capacity);
+            const a = arena.allocator();
+
+            const t0 = nowNs(io);
+            const cands = try d.recall(a, q);
+            engine.rank.rank(cands, .{}, &store, .{});
+            const t1 = nowNs(io);
+
+            const json = try engine.abi.buildJson(a, cands, 0);
+            const t2 = nowNs(io);
+
+            const chunk = try engine.abi.buildChunk(a, cands, 0);
+            const t3 = nowNs(io);
+
+            std.mem.doNotOptimizeAway(json.len);
+            std.mem.doNotOptimizeAway(chunk.len);
+
+            last_count = engine.abi.hdrOf(chunk).count;
+            q1 += t1 - t0;
+            q2 += t2 - t1;
+            q3 += t3 - t2;
+            try r1.append(gpa, t1 - t0);
+            try r2.append(gpa, t2 - t1);
+            try r3.append(gpa, t3 - t2);
+        }
+
+        const f: f64 = @floatFromInt(iters);
+        try w.print("{s:<16} {d:>4}   {d:>9.2}  {d:>8.2}  {d:>8.2}   {d:>6.2}x\n", .{
+            q,
+            last_count,
+            us(@intFromFloat(@as(f64, @floatFromInt(q1)) / f)),
+            us(@intFromFloat(@as(f64, @floatFromInt(q2)) / f)),
+            us(@intFromFloat(@as(f64, @floatFromInt(q3)) / f)),
+            if (q3 > 0) @as(f64, @floatFromInt(q2)) / @as(f64, @floatFromInt(q3)) else 0,
+        });
+    }
+
+    std.mem.sortUnstable(i96, r1.items, {}, std.sort.asc(i96));
+    std.mem.sortUnstable(i96, r2.items, {}, std.sort.asc(i96));
+    std.mem.sortUnstable(i96, r3.items, {}, std.sort.asc(i96));
+
+    const p50 = r1.items.len / 2;
+    const p95 = @min(r1.items.len - 1, r1.items.len * 95 / 100);
+
+    try w.print("\n全量 P50：召回+排序 {d:.2}µs｜JSON {d:.2}µs｜数组 {d:.2}µs\n", .{
+        us(r1.items[p50]), us(r2.items[p50]), us(r3.items[p50]),
+    });
+    try w.print("全量 P95：召回+排序 {d:.2}µs｜JSON {d:.2}µs｜数组 {d:.2}µs\n", .{
+        us(r1.items[p95]), us(r2.items[p95]), us(r3.items[p95]),
+    });
+}
+
+
+/// `env`：这台机器到底能不能跑我们的引擎。判据不是"猜内核版本"，
+/// 而是逐条实测：裸 IO（fsx）能不能读、std.Io 的 statFile 能不能用。
+/// 后者失败 + 前者成功 = 老内核（无 statx），仍可支持（走 fsx）。
+fn runEnv(io: std.Io, gpa: std.mem.Allocator, dict_path: ?[]const u8, w: *std.Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try w.writeAll("== 环境自检 ==\n");
+
+    // Android 上 SELinux 常把 /proc/sys/kernel/* 挡成空文件，退到 /proc/version。
+    const rel = blk: {
+        if (fsx.readAll(io, a, "/proc/sys/kernel/osrelease", 4096) catch null) |r| {
+            const t = std.mem.trim(u8, r, " \r\n\t");
+            if (t.len > 0) break :blk t;
+        }
+        if (fsx.readAll(io, a, "/proc/version", 4096) catch null) |r| {
+            const t = std.mem.trim(u8, r, " \r\n\t");
+            break :blk if (t.len > 0) t else "（读不到）";
+        }
+        break :blk "（读不到）";
+    };
+    try w.print("内核版本        {s}\n", .{rel});
+
+    // ① 裸 IO：目录判定
+    const probe_dir = "/data/local/tmp";
+    const dir_ok = fsx.isDir(io, probe_dir) or fsx.isDir(io, ".");
+    try w.print("fsx.isDir       {s}\n", .{if (dir_ok) "OK" else "FAIL"});
+
+    // ② std.Io 的 statFile（内部 statx，4.11 才有）
+    const st = std.Io.Dir.cwd().statFile(io, ".", .{});
+    if (st) |_| {
+        try w.print("std statFile    OK（内核有 statx，≥4.11）\n", .{});
+    } else |e| {
+        try w.print("std statFile    FAIL（{s}）→ 老内核，无 statx\n", .{@errorName(e)});
+    }
+
+    // ③ 词典能不能真读（按需）
+    if (dict_path) |dp| {
+        const got = fsx.readAll(io, a, dp, 512 << 20);
+        if (got) |bytes| {
+            const magic = if (bytes.len >= 4) bytes[0..4] else "";
+            try w.print("词典读取        OK {d} 字节 magic={s}\n", .{ bytes.len, magic });
+        } else |e| {
+            try w.print("词典读取        FAIL {s}\n", .{@errorName(e)});
+        }
+    }
+
+    const verdict = if (dir_ok) "可运行（fsx 裸 IO 通）" else "不可运行（裸 IO 都失败）";
+    try w.print("\n结论            {s}\n", .{verdict});
+    try w.writeAll("最低支持目标：内核 4.4（Android 6+）；4.11 以下不支持 statx，走 fsx。\n");
 }

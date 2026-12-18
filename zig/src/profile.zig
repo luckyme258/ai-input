@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const sqlite_ro = @import("sqlite_ro.zig");
+const fsx = @import("fsx.zig");
 
 pub const Stats = struct {
     bytes: usize = 0,
@@ -42,7 +43,7 @@ pub const Profile = struct {
         }
         const a = self.arena.allocator();
 
-        self.bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 << 20));
+        self.bytes = try fsx.readAll(io, a, path, 256 << 20);
 
         const db = try sqlite_ro.Db.open(a, self.bytes);
 

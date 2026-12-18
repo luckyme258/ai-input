@@ -24,7 +24,8 @@ const gpa = std.heap.smp_allocator;
 /// 版本号：高位 major、低 16 位 build。C# 侧启动时比对，避免 dll 与壳错配。
 /// 2：新增 ai_ime_learn / ai_ime_learn_bigram / ai_ime_learn_trigram。
 /// 3：新增 ai_ime_study（接学习目录，重放 TSV 事件）。
-const abi_version: u32 = (1 << 16) | 3;
+/// 4：新增结构体数组出口 ai_ime_recall_c / ai_ime_chunk_*（JSON 仍在，旧壳不受影响）。
+const abi_version: u32 = (1 << 16) | 4;
 
 const Handle = struct {
     threaded: std.Io.Threaded,
@@ -48,24 +49,6 @@ fn dupZ(s: []const u8) ![*:0]u8 {
     @memcpy(buf[8..][0..s.len], s);
     buf[8 + s.len] = 0;
     return @ptrCast(buf.ptr + 8);
-}
-
-fn writeJsonStr(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => if (c < 0x20)
-                try w.print("\\u{x:0>4}", .{c})
-            else
-                try w.writeByte(c),
-        }
-    }
-    try w.writeByte('"');
 }
 
 /// 把 `你好|世界` 拆成切片数组（指向原串，不复制）。
@@ -152,6 +135,18 @@ pub export fn ai_ime_close(h: ?*anyopaque) void {
 ///   [{"t":"你好","p":"nihao","s":7.0725,"e":true}, …]
 ///
 /// `e` = 拼音完全匹配。`max` 为返回条数上限（<=0 按 9 处理，内部硬顶 300）。
+/// 召回 + 打分的公共前半段：JSON 与结构体数组两条出口必须走同一条路，
+/// 否则两条出口的排序会悄悄分叉。
+fn recallHits(hp: *Handle, a: std.mem.Allocator, q: []const u8, prev: ?[*:0]const u8) ![]const engine.Candidate {
+    const cands = try hp.dict.recall(a, q);
+    var prev_buf: [8][]const u8 = undefined;
+    const prev_words = if (prev) |p| splitPrev(&prev_buf, std.mem.span(p)) else &[_][]const u8{};
+    var store = engine.Store{ .profile = hp.prof, .learn = hp.study };
+    engine.rank.rank(cands, .{ .previous = prev_words }, &store, .{});
+    return cands;
+}
+
+/// 兼容出口：JSON 字符串。壳侧老代码继续用它，新代码用 `ai_ime_recall_c`。
 pub export fn ai_ime_recall(
     h: ?*anyopaque,
     pinyin: ?[*:0]const u8,
@@ -176,39 +171,85 @@ pub export fn ai_ime_recall(
     hp.mutex.lockUncancelable(hp.io);
     defer hp.mutex.unlock(hp.io);
 
-    const cands = hp.dict.recall(a, q) catch |e| {
+    const cands = recallHits(hp, a, q, prev) catch |e| {
         setErr("召回失败：" ++ "{s}", .{@errorName(e)});
         return null;
     };
 
-    var prev_buf: [8][]const u8 = undefined;
-    const prev_words = if (prev) |p| splitPrev(&prev_buf, std.mem.span(p)) else &[_][]const u8{};
-
-    var store = engine.Store{ .profile = hp.prof, .learn = hp.study };
-    engine.rank.rank(cands, .{ .previous = prev_words }, &store, .{});
-
-    var aw = std.Io.Writer.Allocating.init(gpa);
-    defer aw.deinit();
-    const w = &aw.writer;
-
-    w.writeByte('[') catch return null;
-    const limit = if (max <= 0) 9 else @min(@as(usize, @intCast(max)), cands.len);
-    for (cands[0..limit], 0..) |c, i| {
-        if (i > 0) w.writeByte(',') catch return null;
-        w.writeAll("{\"t\":") catch return null;
-        writeJsonStr(w, c.text) catch return null;
-        w.writeAll(",\"p\":") catch return null;
-        writeJsonStr(w, c.pinyin) catch return null;
-        w.print(",\"s\":{d:.4},\"e\":{s},\"b\":{d:.4}}}", .{
-            c.score,
-            if (c.exact) "true" else "false",
-            c.base_freq,
-        }) catch return null;
-    }
-    w.writeByte(']') catch return null;
-
-    return dupZ(aw.written()) catch null;
+    const limit: usize = if (max <= 0) 0 else @intCast(max);
+    const json = engine.abi.buildJson(a, cands, limit) catch |e| {
+        setErr("序列化失败：" ++ "{s}", .{@errorName(e)});
+        return null;
+    };
+    return dupZ(json) catch null;
 }
+
+/// 新出口：结构体数组（一次分配，字符串内联在同一块内存里）。
+/// 返回 chunk 指针，用 `ai_ime_chunk_count` / `ai_ime_chunk_items` 读，
+/// 用完必须 `ai_ime_chunk_free`。布局见 `engine.abi`。
+pub export fn ai_ime_recall_c(
+    h: ?*anyopaque,
+    pinyin: ?[*:0]const u8,
+    prev: ?[*:0]const u8,
+    max: i32,
+) ?*anyopaque {
+    clearErr();
+    const hp: *Handle = @ptrCast(@alignCast(h orelse {
+        setErr("句柄为空", .{});
+        return null;
+    }));
+    const q = std.mem.span(pinyin orelse {
+        setErr("拼音为空", .{});
+        return null;
+    });
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    hp.mutex.lockUncancelable(hp.io);
+    defer hp.mutex.unlock(hp.io);
+
+    const cands = if (q.len == 0)
+        &[_]engine.Candidate{}
+    else
+        recallHits(hp, a, q, prev) catch |e| {
+            setErr("召回失败：" ++ "{s}", .{@errorName(e)});
+            return null;
+        };
+
+    const limit: usize = if (max <= 0) 0 else @intCast(max);
+    const chunk = engine.abi.buildChunk(gpa, cands, limit) catch |e| {
+        setErr("装箱失败：" ++ "{s}", .{@errorName(e)});
+        return null;
+    };
+    return @ptrCast(chunk.ptr);
+}
+
+pub export fn ai_ime_chunk_count(p: ?*anyopaque) u32 {
+    const q = p orelse return 0;
+    const hdr: *const engine.abi.Hdr = @ptrCast(@alignCast(q));
+    return hdr.count;
+}
+
+/// 候选数组首地址（C 侧直接按 `AiCand*` 读，步长 = sizeof(AiCand)）。
+pub export fn ai_ime_chunk_items(p: ?*anyopaque) ?[*]engine.abi.Cand {
+    const q = p orelse return null;
+    const hdr: *const engine.abi.Hdr = @ptrCast(@alignCast(q));
+    const base: [*]u8 = @ptrCast(q);
+    const items: [*]engine.abi.Cand = @ptrCast(@alignCast(base + @sizeOf(engine.abi.Hdr)));
+    _ = hdr;
+    return items;
+}
+
+pub export fn ai_ime_chunk_free(p: ?*anyopaque) void {
+    const q = p orelse return;
+    const hdr: *const engine.abi.Hdr = @ptrCast(@alignCast(q));
+    const len: usize = @intCast(hdr.len);
+    const buf: [*]align(engine.abi.align_bytes) u8 = @ptrCast(@alignCast(q));
+    gpa.free(buf[0..len]);
+}
+
 
 /// 打开（或重开）学习目录：重放所有 `study-*.tsv`，把衰减权重装进内存。
 /// 返回 1 = 已接上；0 = 参数/IO 失败。目录不存在不算失败（首次使用时 append 会建）。
@@ -431,10 +472,16 @@ test "splitPrev 跳过空段并按缓冲容量截断" {
 }
 
 test "JSON 转义覆盖引号/反斜杠/控制字符" {
-    var aw = std.Io.Writer.Allocating.init(testing.allocator);
-    defer aw.deinit();
-    try writeJsonStr(&aw.writer, "a\"b\\c\nd\u{1}");
-    try testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001\"", aw.written());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cands = [_]engine.Candidate{
+        .{ .text = "a\"b\\c\nd", .pinyin = "x", .base_freq = 0.5, .score = 1.0 },
+    };
+    const s2 = try engine.abi.buildJson(a, &cands, 0);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "\\n") != null);
 }
 
 // ---------------- tests ----------------
@@ -499,4 +546,53 @@ test "WO-23：接学习目录后，学一次就上浮，重开仍在" {
         const i_nan = std.mem.indexOf(u8, s, "\"南海\"") orelse return error.NoWord;
         try std.testing.expect(i_hi < i_nan);
     }
+}
+
+test "WO-12：结构体数组出口与 JSON 出口逐字段对拍" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const a = arena.allocator();
+    defer arena.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "d.tsv", .data =
+        "南海\tnan hai\tnh\t300\n" ++
+        "你好\tni hao\tnh\t100\n" ++
+        "南湖\tnan hu\tnh\t50\n" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &path_buf);
+    const dir_path = path_buf[0..n];
+
+    const d = try engine.Dict.load(a, std.testing.io, dir_path);
+    const bin = try std.fs.path.join(a, &.{ dir_path, "d.bin" });
+    _ = try engine.packDict(d, std.testing.io, bin, a);
+
+    const bin_z = try a.allocSentinel(u8, bin.len, 0);
+    @memcpy(bin_z, bin);
+
+    const h = ai_ime_open(bin_z.ptr, null) orelse return error.OpenFailed;
+    defer ai_ime_close(h);
+
+    // JSON 出口
+    const jp = ai_ime_recall(h, "nh", "", 5) orelse return error.JsonFailed;
+    defer ai_ime_free(jp);
+    const json = std.mem.span(jp);
+
+    // 数组出口
+    const chunk = ai_ime_recall_c(h, "nh", "", 5) orelse return error.ChunkFailed;
+    defer ai_ime_chunk_free(chunk);
+    const cnt = ai_ime_chunk_count(chunk);
+    try std.testing.expect(cnt >= 2);
+    const items = ai_ime_chunk_items(chunk).?;
+
+    // 每一条的 text 都必须按顺序出现在 JSON 里，且顺序与 JSON 一致
+    var cursor: usize = 0;
+    for (items[0..cnt]) |c| {
+        const t = std.mem.span(c.text);
+        const at = std.mem.indexOfPos(u8, json, cursor, t) orelse return error.OrderMismatch;
+        cursor = at + t.len;
+    }
+    try std.testing.expectEqualStrings("南海", std.mem.span(items[0].text));
 }

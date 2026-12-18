@@ -1,3 +1,4 @@
 /.zig-cache/
 # learn.zig 单测的分片只应落在临时目录；这条兜底防再次误提交
 /zig/**/study-*.tsv
+zig/zig-out-android/

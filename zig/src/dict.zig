@@ -19,6 +19,7 @@
 const std = @import("std");
 const model = @import("model.zig");
 const seg = @import("segment.zig");
+const fsx = @import("fsx.zig");
 
 pub const Entry = struct {
     word: []const u8,
@@ -146,12 +147,7 @@ pub const Dict = struct {
         var files: std.ArrayListUnmanaged([]const u8) = .empty;
         var total_bytes: usize = 0;
 
-        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
-            std.log.err("词典路径不可用：{s}（{s}）", .{ path, @errorName(err) });
-            return err;
-        };
-
-        if (stat.kind == .directory) {
+        if (fsx.isDir(io, path)) {
             var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
             defer dir.close(io);
 
@@ -169,12 +165,12 @@ pub const Dict = struct {
 
             for (files.items) |name| {
                 const full_path = try std.fs.path.join(a, &.{ path, name });
-                const data = try std.Io.Dir.cwd().readFileAlloc(io, full_path, a, .limited(64 << 20));
+                const data = try fsx.readAll(io, a, full_path, 64 << 20);
                 total_bytes += data.len;
                 try parseTsv(a, data, &entries);
             }
         } else {
-            const data = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
+            const data = try fsx.readAll(io, a, path, 64 << 20);
             total_bytes += data.len;
             try parseTsv(a, data, &entries);
             try files.append(a, path);
@@ -924,7 +920,7 @@ pub fn packDict(d: *const Dict, io: std.Io, path: []const u8, a: std.mem.Allocat
     };
     @memcpy(out.items[0..@sizeOf(BinHeader)], std.mem.asBytes(&header));
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+    try fsx.writeAll(io, path, out.items);
     return out.items.len;
 }
 
@@ -939,7 +935,7 @@ pub fn openBin(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Dict {
     const a = self.arena.allocator();
 
     const t_start = std.Io.Timestamp.now(io, .awake).nanoseconds;
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(512 << 20));
+    const bytes = try fsx.readAll(io, a, path, fsx.max_file_bytes);
     const t_read = std.Io.Timestamp.now(io, .awake).nanoseconds;
     if (bytes.len < @sizeOf(BinHeader)) return error.BadDictFile;
     const h = std.mem.bytesToValue(BinHeader, bytes[0..@sizeOf(BinHeader)]);
@@ -1019,13 +1015,10 @@ fn materializeKeys(
 
 /// 统一入口：目录/TSV 走解析，dict.bin 走零拷贝加载。
 pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Dict {
-    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
-    if (stat.kind == .file) {
-        // 看前 4 字节认 magic，避免依赖扩展名。
+    // 看前 4 字节认 magic，避免依赖扩展名。用 fsx：老内核（4.4/4.9）没有 statx。
+    if (!fsx.isDir(io, path)) {
         var head: [4]u8 = undefined;
-        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        defer file.close(io);
-        const got = try file.readPositionalAll(io, &head, 0);
+        const got = fsx.readHead(io, path, &head) catch 0;
         if (got == 4 and std.mem.eql(u8, &head, &bin_magic)) return openBin(gpa, io, path);
     }
     return Dict.load(gpa, io, path);
@@ -1232,7 +1225,7 @@ test "dict.bin 打包回读与 TSV 逐位一致" {
 
     // 独立解析器：内存里逐字节修改后 magic 不符应被拒
     {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, bn, arena.allocator(), .limited(1 << 20));
+        const bytes = try fsx.readAll(io, arena.allocator(), bn, 1 << 20);
         try std.testing.expectEqualSlices(u8, &bin_magic, bytes[0..4]);
     }
 }

@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const engine = @import("engine");
+const fsx = engine.fsx;
 
 /// 首选命中之外还要额外按几次才选到：候选格 6 个/屏，翻一页算一次。
 const per_screen: usize = 6;
@@ -66,7 +67,7 @@ pub fn run(
     }
     const load_ms = msOf(nowNs(io) - t_load0);
 
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, corpus_path, arena, .limited(16 << 20));
+    const bytes = try fsx.readAll(io, arena, corpus_path, 16 << 20);
 
     var buckets: std.ArrayList(Bucket) = .empty;
     defer buckets.deinit(gpa);

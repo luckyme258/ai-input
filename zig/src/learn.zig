@@ -10,6 +10,7 @@
 //! 九列：ts / dev / seq / word / py / prev / act / rank / keys
 
 const std = @import("std");
+const fsx = @import("fsx.zig");
 
 /// 半衰期：默认 30 天。用户的用词习惯会变，老事件不该永久等权。
 pub const default_half_life_days: f64 = 30.0;
@@ -62,9 +63,10 @@ fn civilFromDays(z_in: i64) Civil {
     return .{ .y = y, .m = @intCast(m), .d = @intCast(d) };
 }
 
-/// 追加一条事件。实现是「读旧 + 拼新 + 写回」：日志按天分片、单日几百 KB，
-/// 这样换来的是纯函数式持久化（不需要 file handle 生命周期管理），
-/// 崩溃最多丢最后一次写。真的要做 O(1) 追加时再换 openFile(.write)。
+/// 追加一条事件：**纯追加**（O_APPEND），不再"读旧+拼新+写回"。
+/// 好处：① 每次学习只写一行，不再全量重写；② 两个进程同时写同一分片也不会
+/// 互相覆盖整份文件；③ 老内核（4.4/4.9）上不碰 statx。
+/// 文件不存在时先写表头，再写这一行。
 pub fn append(io: std.Io, arena: std.mem.Allocator, dir_path: []const u8, ev: Event) !void {
     var name_buf: [64]u8 = undefined;
     const name = try shardName(&name_buf, ev.ts);
@@ -72,32 +74,36 @@ pub fn append(io: std.Io, arena: std.mem.Allocator, dir_path: []const u8, ev: Ev
     var line_buf: [1024]u8 = undefined;
     const line = try formatEvent(&line_buf, ev);
 
-    var out: std.ArrayListUnmanaged(u8) = .empty;
     const full = try std.fs.path.join(arena, &.{ dir_path, name });
 
-    const old = std.Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(8 << 20)) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
+    // 目录不存在就先建（mkdirs 幂等）。
+    if (!fsx.isDir(io, dir_path)) try fsx.mkdirs(io, dir_path);
 
-    if (old) |data| {
-        try out.appendSlice(arena, data);
-        if (data.len > 0 and data[data.len - 1] != '\n') try out.append(arena, '\n');
-    } else {
-        if (std.Io.Dir.cwd().openDir(io, dir_path, .{})) |dir| {
-            dir.close(io);
-        } else |err| switch (err) {
-            error.FileNotFound => try std.Io.Dir.cwd().createDirPath(io, dir_path),
-            else => return err,
-        }
+    // 文件不存在（或为空）时补表头。用 readHead 探一下，避免多读整个分片。
+    var probe: [1]u8 = undefined;
+    const exists = (fsx.readHead(io, full, &probe) catch 0) > 0;
 
-        try out.appendSlice(arena, header);
-        try out.append(arena, '\n');
+    if (!exists) {
+        var two: [1200]u8 = undefined;
+        var n: usize = 0;
+        @memcpy(two[0..header.len], header);
+        n = header.len;
+        two[n] = '\n';
+        n += 1;
+        @memcpy(two[n..][0..line.len], line);
+        n += line.len;
+        two[n] = '\n';
+        n += 1;
+        return fsx.writeAll(io, full, two[0..n]);
     }
-    try out.appendSlice(arena, line);
-    try out.append(arena, '\n');
 
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full, .data = out.items });
+    var two: [1200]u8 = undefined;
+    var n: usize = 0;
+    @memcpy(two[0..line.len], line);
+    n = line.len;
+    two[n] = '\n';
+    n += 1;
+    return fsx.appendAll(io, full, two[0..n]);
 }
 
 /// 重放结果：词的衰减权重 + 统计。
@@ -176,7 +182,7 @@ pub fn replay(
 
     for (names.items) |name| {
         const full = try std.fs.path.join(a, &.{ dir_path, name });
-        const data = try std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(64 << 20));
+        const data = try fsx.readAll(io, a, full, 64 << 20);
         store.bytes += data.len;
 
         var lines = std.mem.splitScalar(u8, data, '\n');

@@ -9,6 +9,10 @@ pub const sqlite_ro = @import("sqlite_ro.zig");
 /// 用户记忆的内存快照（word_freq / bigram / trigram）
 pub const profile = @import("profile.zig");
 pub const learn = @import("learn.zig");
+/// C ABI 的数据形态（结构体数组布局 / JSON），CLI 基准与 DLL 共用同一段代码。
+pub const abi = @import("abi.zig");
+/// 裸文件 IO（Linux 只用 4.4 都有的系统调用，绕开 statx）。
+pub const fsx = @import("fsx.zig");
 
 pub const Candidate = model.Candidate;
 pub const InputContext = model.InputContext;
@@ -26,4 +30,6 @@ test {
     _ = @import("rank.zig");
     _ = @import("sqlite_ro.zig");
     _ = @import("profile.zig");
+    _ = @import("abi.zig");
+    _ = @import("fsx.zig");
 }
