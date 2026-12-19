@@ -153,7 +153,7 @@ fn recallHitsT9(hp: *Handle, a: std.mem.Allocator, q: []const u8, prev: ?[*:0]co
     // 旧的前缀数字索引只认「整词全拼打头的数字」，95464（y + jing）这类首字母打法必然 0 条，
     // 所以 ≥2 位一律走树；1 位仍走前缀召回（单键就是「看看有哪些字」）。
     if (q.len >= 2) {
-        const hits = try engine.dict.composeDigits(hp.dict, a, q, 10, .{});
+        const hits = try engine.dict.composeDigits(hp.dict, a, q, engine.dict.Dict.t9_beam, .{});
         const out = try a.alloc(engine.Candidate, hits.len);
         for (hits, 0..) |h, i| {
             out[i] = .{

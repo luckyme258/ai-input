@@ -1099,6 +1099,10 @@ pub const Dict = struct {
     pub const seg_max_word_syl: usize = 5;
     pub const seg_max_homophones: usize = 3;
     pub const seg_max_nodes: usize = 60000;
+    /// T9 树 DP 专用 beam。26 键沿用 seg_beam=8（已验收，不动）；九宫格 8 太窄：
+    /// 95464（y+jing）同数字的裸词一大把（已经/眼睛/燕京/震惊/直径…），
+    /// beam 8 会把「眼镜」直接挤掉，用户选都选不到，学习就永远不发生。
+    pub const t9_beam: usize = 24;
 
     pub const SentHit = struct {
         text: []const u8,
@@ -2474,14 +2478,14 @@ pub fn composeDigits(d: *const Dict, alloc: std.mem.Allocator, raw: []const u8, 
     const dg = buf[0..n];
     if (n < 2) return &.{}; // 1 位全是候选，凑整句纯属干扰
 
-    const beam = Dict.seg_beam;
+    const beam = Dict.t9_beam;
     const lists = try alloc.alloc(i32, (n + 1) * beam);
     @memset(lists, -1);
     const counts = try alloc.alloc(u8, n + 1);
     @memset(counts, 0);
 
     var pool: std.ArrayListUnmanaged(T9Hyp) = .empty;
-    try pool.ensureTotalCapacity(alloc, (n + 1) * Dict.seg_beam * 4);
+    try pool.ensureTotalCapacity(alloc, (n + 1) * Dict.t9_beam * 4);
     try pool.append(alloc, .{ .score = 0, .prev = -1, .word = std.math.maxInt(u32) });
     lists[0] = 0;
     counts[0] = 1;
@@ -2509,7 +2513,7 @@ pub fn composeDigits(d: *const Dict, alloc: std.mem.Allocator, raw: []const u8, 
     if (src.len == 0) return &.{};
 
     // 按分数降序（越高越好）
-    var idxs: [Dict.seg_beam]i32 = undefined;
+    var idxs: [Dict.t9_beam]i32 = undefined;
     var m: usize = 0;
     for (src) |h| {
         idxs[m] = h;
@@ -2525,7 +2529,7 @@ pub fn composeDigits(d: *const Dict, alloc: std.mem.Allocator, raw: []const u8, 
         idxs[j] = x;
     }
 
-    const lim = if (limit == 0) 10 else @min(limit, Dict.seg_beam);
+    const lim = if (limit == 0) 10 else @min(limit, Dict.t9_beam);
     var out: std.ArrayListUnmanaged(Dict.SentHit) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
 
