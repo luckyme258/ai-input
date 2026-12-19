@@ -25,7 +25,8 @@ const gpa = std.heap.smp_allocator;
 /// 2：新增 ai_ime_learn / ai_ime_learn_bigram / ai_ime_learn_trigram。
 /// 3：新增 ai_ime_study（接学习目录，重放 TSV 事件）。
 /// 4：新增结构体数组出口 ai_ime_recall_c / ai_ime_chunk_*（JSON 仍在，旧壳不受影响）。
-const abi_version: u32 = (1 << 16) | 4;
+/// 5：新增 ai_ime_learn_t9（九宫格整句记忆：同一串数字学一次，下次置顶）。
+const abi_version: u32 = (1 << 16) | 5;
 
 const Handle = struct {
     threaded: std.Io.Threaded,
@@ -408,6 +409,66 @@ pub export fn ai_ime_learn(h: ?*anyopaque, word: ?[*:0]const u8, delta: f64) i32
         ok = 1;
     }
     return ok;
+}
+
+pub export fn ai_ime_learn_t9(h: ?*anyopaque, digits: ?[*:0]const u8, text: ?[*:0]const u8, delta: f64) i32 {
+    clearErr();
+    const hp: *Handle = @ptrCast(@alignCast(h orelse {
+        setErr("句柄为空", .{});
+        return 0;
+    }));
+    const dg = std.mem.span(digits orelse {
+        setErr("数字串为空", .{});
+        return 0;
+    });
+    const tx = std.mem.span(text orelse {
+        setErr("整句为空", .{});
+        return 0;
+    });
+    if (!engine.learn.isAllDigits(dg)) {
+        setErr("不是九宫格数字串（只认 2~9）", .{});
+        return 0;
+    }
+    if (tx.len == 0) {
+        setErr("整句为空", .{});
+        return 0;
+    }
+    const st = hp.study orelse {
+        setErr("没有学习目录", .{});
+        return 0;
+    };
+
+    hp.mutex.lockUncancelable(hp.io);
+    defer hp.mutex.unlock(hp.io);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const now_ms = @divFloor(std.Io.Timestamp.now(hp.io, .real).nanoseconds, std.time.ns_per_ms);
+    const ev = engine.learn.Event{
+        .ts = @intCast(@divFloor(now_ms, 1000)),
+        .dev = "capi",
+        .seq = @intCast(@max(@as(i128, 1), now_ms)),
+        .word = tx,
+        .py = dg,
+        .act = "t9",
+        .rank = 0,
+        .keys = 0,
+    };
+    // 先落盘：写不进去就别假装记住了。
+    engine.learn.append(hp.io, arena.allocator(), st.dir, ev) catch |e| {
+        setErr("整句事件写盘失败：{s}", .{@errorName(e)});
+        return 0;
+    };
+    st.bumpWord(tx, delta) catch {
+        setErr("学习层内存更新失败", .{});
+        return 0;
+    };
+    st.bumpSent(dg, tx, delta) catch {
+        setErr("整句记忆更新失败", .{});
+        return 0;
+    };
+    hp.dict.attachLearn(st);
+    return 1;
 }
 
 pub export fn ai_ime_learn_bigram(h: ?*anyopaque, prev: ?[*:0]const u8, next: ?[*:0]const u8) i32 {
