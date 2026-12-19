@@ -22,6 +22,12 @@ const seg = @import("segment.zig");
 const fsx = @import("fsx.zig");
 const learn = @import("learn.zig");
 
+/// 音节的数字形：`jing` → `5464`（T9 树 DP 逐位比对用）。
+pub const SylDig = struct {
+    d: [8]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    len: u8 = 0,
+};
+
 pub const Entry = struct {
     word: []const u8,
     pinyin: []const u8,
@@ -99,6 +105,9 @@ pub const Dict = struct {
     syllable_list: []const []const u8 = &.{},
     /// 音节集合（成员判断用）：T9 数字流连打要靠它判断「这个字母串是否已构成一个完整音节」。
     syl_set: std.StringHashMapUnmanaged(void) = .empty,
+    /// 音节的数字串（与 `syllable_list` 同序）。树 DP 每步要对每个子音节比对数字，
+    /// 现算（字符串→数字）在根节点 472 个分支上是主要开销，所以加载时一次算好。
+    syl_dig: []const SylDig = &.{},
     /// 数字前缀 → 音节表：键是音节的数字形（`xiang` → `94264`）的任意前缀，值是数字形以它开头的音节。
     /// 一份表同时服务三种打法：长度 1 是首字母、整长是全拼、末位半截是末尾容错。
     syl_by_digits: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = .empty,
@@ -1004,11 +1013,21 @@ pub const Dict = struct {
     /// 建音节索引：成员表 + 数字前缀表（`load` 与 `openBin` 两条路都要调，别只加一条）。
     fn buildSylIndex(self: *Dict) !void {
         const a = self.arena.allocator();
-        for (self.syllable_list) |s| {
+        const digs = try a.alloc(SylDig, self.syllable_list.len);
+        for (self.syllable_list, 0..) |s, si| {
             try self.syl_set.put(a, s, {});
             var dbuf: [8]u8 = undefined;
-            if (s.len > dbuf.len) continue;
-            for (s, 0..) |ch, ix| dbuf[ix] = digitOf(ch);
+            var dlen: usize = 0;
+            var ok = true;
+            if (s.len <= dbuf.len) {
+                for (s, 0..) |ch, ix| {
+                    dbuf[ix] = digitOf(ch);
+                    if (dbuf[ix] < '2' or dbuf[ix] > '9') ok = false;
+                }
+                dlen = s.len;
+            } else ok = false;
+            if (ok) digs[si] = .{ .d = dbuf, .len = @intCast(dlen) };
+            if (!ok) continue;
             var l: usize = 1;
             while (l <= s.len) : (l += 1) {
                 const key = try a.dupe(u8, dbuf[0..l]);
@@ -1017,6 +1036,7 @@ pub const Dict = struct {
                 try gop.value_ptr.append(a, s);
             }
         }
+        self.syl_dig = digs;
     }
 
     /// 诊断用：直接拿「已拼好的键」（可含 0x00）查命中的键条数，不做归一化。
@@ -1055,6 +1075,10 @@ pub const Dict = struct {
         base_w: f64 = 0.0,
         /// 每多切一刀的固定罚分（默认 0：语言模型自己会罚，额外罚会过度合并）。
         word_penalty: f64 = 0.90,
+        /// 九宫格「全首字母打法」（一音节只吃 1 位数字）的词罚系数。
+        /// 全拼下 0.9 的罚是为了防碎词；但 T9 上一音节一位是主用法，
+        /// 4 字口语句（我想吃饭 = 9923）被 4×0.9 压出前 8、用户连选的入口都没有。
+        t9_init_pen: f64 = 1.0,
         /// 秩的平滑常数：避免 idx=0 时无限大，也压低「了/是」这类超高频单字的支配力。
         rank_smooth: f64 = 10.0,
         /// 每音节给的整词奖励：一个词被词典收成整体、且音节越多，越像固定搭配。
@@ -2188,12 +2212,16 @@ const T9Composer = struct {
 
     fn pushHyps(self: *T9Composer, from: usize, to: usize, word: u32, cost: f64) void {
         const cnt = self.counts[from];
+        last_push += 1;
         var i: usize = 0;
         while (i < cnt) : (i += 1) {
             const hp_idx = self.lists[from * self.beam + i];
-            const base = self.pool.items[@intCast(hp_idx)].score;
+            const score = self.pool.items[@intCast(hp_idx)].score + cost;
+            // from 的 beam 按分数降序，第一个进不去后面全进不去，直接收工
+            if (self.beamWorst(to) > score) break;
+            last_ins += 1;
             self.insert(to, .{
-                .score = base + cost,
+                .score = score,
                 .prev = hp_idx,
                 .word = word,
             });
@@ -2265,47 +2293,176 @@ const T9Composer = struct {
         }
     }
 
-    /// 逐音节推进：`start` 是词起始数字位，`p` 是当前数字位，`klen` 是 keybuf 已有长度。
-    fn walk(self: *T9Composer, start: usize, p: usize, keybuf: *[96]u8, klen: usize, depth: usize) void {
+    /// 收一个**树节点**上的词：叶子就是这个音节序列的全部同音词条（下标升序 = 词频序）。
+    /// 树路径下不再需要「拼音前缀是否存在」的检查——能走到这个节点，序列本身就是词典里的。
+    fn closeNode(self: *T9Composer, from: usize, to: usize, node: u32, key: []const u8, extra: f64, used: usize) void {
+        const tree = self.d.t9_tree orelse return;
+        const lo = tree.lbase[node];
+        const hi = tree.lbase[node + 1];
+
+        var syls: usize = 1;
+        for (key) |ch| {
+            if (ch == 0) syls += 1;
+        }
+
+        // 全首字母打法（每个音节只吃 1 位）单独给一个词罚系数：
+        // 九宫格上「一音节一位」是主用法，不该和全拼的防碎词罚同一档。
+        const pen = self.wq.word_penalty * (if (used == syls) self.wq.t9_init_pen else 1.0);
+
+        // 剪枝：目标位 beam 已满、且「本段最好前缀 + 本段代价」都进不去，就整段跳过。
+        // 多词句每次收词都要复制一遍 from 的 beam，没有这道剪枝 4 位以上的输入会翻几倍。
+        const from_cnt = self.counts[from];
+        if (from_cnt == 0) return;
+        const base_best = self.pool.items[@intCast(self.lists[from * self.beam])].score;
+
+        var got: usize = 0;
+        var i: usize = lo;
+        while (i < hi and got < Dict.seg_max_homophones) : (i += 1) {
+            const idx = tree.leaf[i];
+            const e = self.d.entries[idx];
+            const rank = @as(f64, @floatFromInt(idx)) + self.wq.rank_smooth;
+            const cost = self.wq.idx_w * -std.math.log10(rank) +
+                self.wq.base_w * std.math.log10(e.base + 0.02) +
+                self.wq.syl_bonus * @as(f64, @floatFromInt(syls)) -
+                pen + extra;
+            if (self.beamWorst(to) > base_best + cost) continue;
+            self.pushHyps(from, to, idx, cost);
+            got += 1;
+        }
+        self.pushLearned(from, to, key, extra);
+    }
+
+    /// 目标位 beam 已满时的最低分（未满返回 −∞），用于收词前剪枝。
+    fn beamWorst(self: *T9Composer, pos: usize) f64 {
+        if (self.counts[pos] < self.beam) return -std.math.inf(f64);
+        return self.pool.items[@intCast(self.lists[pos * self.beam + self.beam - 1])].score;
+    }
+
+    /// 个人词库（按完整拼音查，与 26 键共用 `learn_py`）：学过的词在 T9 上一样要冒头。
+    fn pushLearned(self: *T9Composer, from: usize, to: usize, key: []const u8, extra: f64) void {
+        const st = self.d.learn orelse return;
+        if (self.d.learn_indexed != st.count()) return;
+
+        var plain: [96]u8 = undefined;
+        var pn: usize = 0;
+        for (key) |ch| {
+            if (ch == 0) continue;
+            if (pn == plain.len) break;
+            plain[pn] = ch;
+            pn += 1;
+        }
+        const list = self.d.learn_py.get(plain[0..pn]) orelse return;
+        for (list.items) |lw| {
+            const bw = @min(self.wq.learn_cap, lw.w);
+            const cost = self.wq.user_w * bw - self.wq.word_penalty + extra;
+            const cnt = self.counts[from];
+            var j: usize = 0;
+            while (j < cnt) : (j += 1) {
+                const hp_idx = self.lists[from * self.beam + j];
+                const base = self.pool.items[@intCast(hp_idx)].score;
+                self.insertPinned(to, .{
+                    .score = base + cost,
+                    .prev = hp_idx,
+                    .word = std.math.maxInt(u32),
+                    .learned = lw.text,
+                });
+            }
+        }
+    }
+
+    /// 音节 → 数字串（边长 ≤ 6，现算比查表便宜）。
+    fn digOf(s: []const u8, out: *[8]u8) usize {
+        var n: usize = 0;
+        for (s) |ch| {
+            if (n == out.len) break;
+            const dg2 = Dict.digitOf(ch);
+            if (dg2 < '2' or dg2 > '9') return 0;
+            out[n] = dg2;
+            n += 1;
+        }
+        return n;
+    }
+
+    /// 在**音节前缀树**上推进（v3 路径）。
+    ///
+    /// `start` 是词起始数字位，`node` 当前树节点，`p` 当前数字位，`keybuf` 已拼的拼音（0 分隔）。
+    /// 对每个子音节，按「与输入前缀共同的长度」`l` 分三种情况：
+    ///   l == 音节长度 → 全拼，吃 l 位；
+    ///   l == 1        → 首字母，吃 1 位（任意位置都允许）；
+    ///   1 < l < 长度且 p+l == n → 末尾半音节，罚 0.3。
+    fn walk(self: *T9Composer, start: usize, node: u32, p: usize, keybuf: *[96]u8, klen: usize, depth: usize) void {
         if (self.nodes >= Dict.seg_max_nodes) return;
         self.nodes += 1;
 
+        const tree = self.d.t9_tree orelse return;
         const n = self.dg.len;
-        var l: usize = 1;
-        while (l <= 6 and p + l <= n) : (l += 1) {
-            const chunk = self.dg[p .. p + l];
-            const list = self.d.syl_by_digits.get(chunk) orelse continue;
-            const at_end = (p + l == n);
+        const rest = n - p;
 
-            for (list.items) |s| {
-                // s.len == l：全拼（数字够长，整段吃掉）
-                // s.len >  l：只打了 s 的一部分 —— l=1 是首字母（任何位置都允许），l>1 只允许出现在末尾（末尾半截）
-                // s.len <  l：不可能，跳过
-                if (s.len < l) continue;
-                const partial = s.len > l;
-                if (partial and l > 1 and !at_end) continue;
-                const penalty: f64 = if (partial and l > 1) -0.3 else 0;
+        const c0: u32 = tree.cbase[node];
+        const c1: u32 = tree.cbase[node + 1];
+        var ei: u32 = c0;
+        while (ei < c1) : (ei += 1) {
+            last_trans += 1;
+            const sid = tree.esyl[ei];
+            const info = self.d.syl_dig[sid];
+            const dl: usize = info.len;
+            if (dl == 0) continue;
+            const syl = self.d.syllable_list[sid];
+            const child = tree.echild[ei];
+
+            var l: usize = 1;
+            while (l <= dl and l <= rest) : (l += 1) {
+                if (self.dg[p + l - 1] != info.d[l - 1]) break;
+
+                const at_end = (l == rest);
+                const full = (l == dl);
+                var pen: f64 = 0;
+                if (!full) {
+                    if (l == 1) {
+                        // 首字母：任何位置都收
+                    } else if (at_end) {
+                        pen = -0.3; // 末尾半音节
+                    } else {
+                        continue;
+                    }
+                }
 
                 const sep: usize = if (klen == 0) 0 else 1;
-                if (klen + sep + s.len + 2 >= keybuf.len) continue;
+                if (klen + sep + syl.len + 2 >= keybuf.len) continue;
                 if (sep == 1) keybuf[klen] = 0;
-                @memcpy(keybuf[klen + sep ..][0..s.len], s);
-                const nk = klen + sep + s.len;
+                @memcpy(keybuf[klen + sep ..][0..syl.len], syl);
+                const nk = klen + sep + syl.len;
+                const q = p + l;
 
-                // 规则一：拼音前缀必须存在，否则这条路整条死。
-                if (self.d.rangeOf(keybuf[0..nk]) == 0) continue;
-
-                if (at_end) self.closeWord(start, n, keybuf[0..nk], penalty);
-                if (p + l < n and depth + 1 < Dict.seg_max_word_syl) {
-                    self.walk(start, p + l, keybuf, nk, depth + 1);
+                // 词边界：这个节点挂着叶子就说明「start..q」这段数字构成一个词，
+                // 立刻收一笔到 q（多词句靠这一步串起来：「什么时候」= 什么 + 时候）。
+                if (tree.lbase[child] < tree.lbase[child + 1]) {
+                    self.closeNode(start, q, child, keybuf[0..nk], pen, q - start);
+                }
+                // 同一个词继续往后长（「无线充电」这种 4 音节词条）
+                if (q < n and depth + 1 < Dict.seg_max_word_syl) {
+                    self.walk(start, child, q, keybuf, nk, depth + 1);
                 }
             }
         }
     }
 };
 
+/// 诊断：上一次 T9 连打实际访问了多少个「(start,node,pos)」状态（调参用）。
+pub var last_nodes: usize = 0;
+/// 诊断：子音节转移次数（状态 × 子节点）
+pub var last_trans: usize = 0;
+/// 诊断：pushHyps 调用次数
+pub var last_push: usize = 0;
+/// 诊断：beam 实际插入次数
+pub var last_ins: usize = 0;
+
 /// 数字流连打主入口：返回整句候选（分数越高越靠前）。
 pub fn composeDigits(d: *const Dict, alloc: std.mem.Allocator, raw: []const u8, limit: usize, wq: Dict.SegWeights) ![]Dict.SentHit {
+    last_nodes = 0;
+    last_trans = 0;
+    last_push = 0;
+    last_ins = 0;
     var buf: [24]u8 = undefined;
     var n: usize = 0;
     for (raw) |ch| {
@@ -2324,6 +2481,7 @@ pub fn composeDigits(d: *const Dict, alloc: std.mem.Allocator, raw: []const u8, 
     @memset(counts, 0);
 
     var pool: std.ArrayListUnmanaged(T9Hyp) = .empty;
+    try pool.ensureTotalCapacity(alloc, (n + 1) * Dict.seg_beam * 4);
     try pool.append(alloc, .{ .score = 0, .prev = -1, .word = std.math.maxInt(u32) });
     lists[0] = 0;
     counts[0] = 1;
@@ -2343,10 +2501,11 @@ pub fn composeDigits(d: *const Dict, alloc: std.mem.Allocator, raw: []const u8, 
     while (pos < n) : (pos += 1) {
         if (c.counts[pos] == 0) continue;
         var keybuf: [96]u8 = undefined;
-        c.walk(pos, pos, &keybuf, 0, 0);
+        c.walk(pos, 0, pos, &keybuf, 0, 0);
     }
 
     const src = lists[n * beam ..][0..counts[n]];
+    last_nodes = c.nodes;
     if (src.len == 0) return &.{};
 
     // 按分数降序（越高越好）

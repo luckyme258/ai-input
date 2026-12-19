@@ -84,6 +84,8 @@ pub fn run(
     seg: bool,
     seg_w: engine.SegWeights,
     t9_w: f64,
+    t9_compose: bool,
+    t9_wp: f64,
     w: *std.Io.Writer,
 ) !void {
     const t_load0 = nowNs(io);
@@ -161,6 +163,17 @@ pub fn run(
         var n_texts: usize = 0;
         if (seg and !t9) {
             const hits = try d.compose(scratch, py, max_c, seg_w);
+            for (hits) |h| {
+                if (n_texts == texts.len) break;
+                texts[n_texts] = h.text;
+                n_texts += 1;
+            }
+        }
+        // T9 走音节树整串组合：同一串数字里音节可全拼、可只打首字母，和多词句
+        if (t9 and t9_compose) {
+            var cw = seg_w;
+            if (!std.math.isNan(t9_wp)) cw.word_penalty = t9_wp;
+            const hits = try engine.dict.composeDigits(d, scratch, query, max_c, cw);
             for (hits) |h| {
                 if (n_texts == texts.len) break;
                 texts[n_texts] = h.text;

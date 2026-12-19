@@ -84,9 +84,17 @@ pub fn main(init: std.process.Init) !void {
         var seg_mode = false;
         var seg_w = engine.SegWeights{};
         var t9_w: f64 = 2.0;
+        var t9_compose = false;
+        var t9_wp: f64 = std.math.nan(f64);
         for (argv[4..]) |a| {
             if (std.mem.eql(u8, a, "--t9")) {
                 t9 = true;
+            } else if (std.mem.eql(u8, a, "--t9compose")) {
+                t9_compose = true;
+            } else if (std.mem.startsWith(u8, a, "--t9wp=")) {
+                t9_wp = std.fmt.parseFloat(f64, a["--t9wp=".len..]) catch t9_wp;
+            } else if (std.mem.startsWith(u8, a, "--t9ip=")) {
+                seg_w.t9_init_pen = std.fmt.parseFloat(f64, a["--t9ip=".len..]) catch seg_w.t9_init_pen;
             } else if (std.mem.startsWith(u8, a, "--t9w=")) {
                 t9_w = std.fmt.parseFloat(f64, a["--t9w=".len..]) catch t9_w;
             } else if (std.mem.eql(u8, a, "--seg")) {
@@ -101,7 +109,7 @@ pub fn main(init: std.process.Init) !void {
                 max_c = std.fmt.parseInt(usize, a, 10) catch max_c;
             }
         }
-        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, t9, seg_mode, seg_w, t9_w, w);
+        try eval.run(io, gpa, arena, argv[2], argv[3], max_c, t9, seg_mode, seg_w, t9_w, t9_compose, t9_wp, w);
     } else if (std.mem.eql(u8, cmd, "t9")) {
         if (argv.len < 4) return usageErr(io, "t9 需要词典路径与数字串（2~9）");
         var show: usize = 20;
@@ -137,15 +145,20 @@ pub fn main(init: std.process.Init) !void {
         if (argv.len < 4) return usageErr(io, "t9seg 需要词典路径与数字串");
         var show: usize = 10;
         var study_dir: ?[]const u8 = null;
+        var tw = engine.SegWeights{};
         var ai: usize = 4;
         while (ai < argv.len) : (ai += 1) {
             if (std.mem.startsWith(u8, argv[ai], "--study=")) {
                 study_dir = argv[ai]["--study=".len..];
+            } else if (std.mem.startsWith(u8, argv[ai], "--t9wp=")) {
+                tw.word_penalty = std.fmt.parseFloat(f64, argv[ai]["--t9wp=".len..]) catch tw.word_penalty;
+            } else if (std.mem.startsWith(u8, argv[ai], "--t9ip=")) {
+                tw.t9_init_pen = std.fmt.parseFloat(f64, argv[ai]["--t9ip=".len..]) catch tw.t9_init_pen;
             } else {
                 show = std.fmt.parseInt(usize, argv[ai], 10) catch 10;
             }
         }
-        try runT9Compose(io, gpa, arena, argv[2], argv[3], show, study_dir, w);
+        try runT9Compose(io, gpa, arena, argv[2], argv[3], show, study_dir, tw, w);
     } else if (std.mem.eql(u8, cmd, "keys")) {
         if (argv.len < 3) return usageErr(io, "keys 需要词典路径");
         try runKeys(io, gpa, arena, argv[2], w);
@@ -863,6 +876,7 @@ fn runT9Compose(
     digits: []const u8,
     show: usize,
     study_dir: ?[]const u8,
+    tw: engine.SegWeights,
     w: *std.Io.Writer,
 ) !void {
     const d = try loadDict(io, gpa, path);
@@ -881,10 +895,13 @@ fn runT9Compose(
     defer if (study_dir != null) st.deinit();
 
     const t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
-    const hits = try engine.dict.composeDigits(d, arena, digits, show, .{});
+    const hits = try engine.dict.composeDigits(d, arena, digits, show, tw);
     const us_elapsed = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
 
-    try w.print("数字「{s}」拼出 {d} 条整句（{d:.0} µs）\n", .{ digits, hits.len, us_elapsed });
+    try w.print("数字「{s}」拼出 {d} 条整句（{d:.0} µs，状态 {d}，转移 {d}，push {d}，ins {d}）\n", .{
+        digits,     hits.len,           us_elapsed,
+        engine.dict.last_nodes, engine.dict.last_trans, engine.dict.last_push, engine.dict.last_ins,
+    });
     for (hits, 0..) |h, i| {
         try w.print("{d:>3}. {s:<24} {d} 词  score={d:.4}\n", .{ i + 1, h.text, h.words, h.score });
     }
