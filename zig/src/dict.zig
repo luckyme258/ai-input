@@ -2568,5 +2568,34 @@ pub fn composeDigits(d: *const Dict, alloc: std.mem.Allocator, raw: []const u8, 
         if (out.items.len >= lim) break;
     }
 
+    // —— 九宫格整句记忆：这一串数字以前上过屏的整句，直接钉在队首 ——
+    // 树打分永远救不了「我想吃饭」（4 个词的联合概率必然输给 1 个四音节词条），
+    // 但用户选过一次，下次同一串数字就该先给这句话。
+    if (d.learn) |st| {
+        if (st.count() == d.learn_indexed) {
+            var mem: [4]learn.Sent = undefined;
+            const nm = st.sentFor(dg, &mem);
+            if (nm > 0) {
+                var res: std.ArrayListUnmanaged(Dict.SentHit) = .empty;
+                const top = if (out.items.len > 0) out.items[0].score else 0;
+                for (mem[0..nm]) |s| {
+                    if (seen.contains(s.text)) continue;
+                    const bw = @min(wq.learn_cap, s.w);
+                    try res.append(alloc, .{
+                        .text = s.text,
+                        .score = top + wq.user_w * bw,
+                        .words = 1,
+                    });
+                    try seen.put(alloc, s.text, {});
+                }
+                for (out.items) |h| {
+                    if (res.items.len >= lim) break;
+                    try res.append(alloc, h);
+                }
+                return res.items;
+            }
+        }
+    }
+
     return out.items;
 }

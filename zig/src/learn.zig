@@ -106,10 +106,19 @@ pub fn append(io: std.Io, arena: std.mem.Allocator, dir_path: []const u8, ev: Ev
     return fsx.appendAll(io, full, two[0..n]);
 }
 
+/// 一条整句记忆：上屏文本 + 衰减权重。
+pub const Sent = struct {
+    text: []const u8,
+    w: f64,
+};
+
 /// 重放结果：词的衰减权重 + 统计。
 pub const Store = struct {
     arena: std.heap.ArenaAllocator,
     word_w: std.StringHashMapUnmanaged(f64) = .empty,
+    /// 九宫格整句记忆：数字串 → 学过的整句。26 键只按词学，T9 还必须记住「这一串数字
+    /// 上次上屏的是哪句话」，否则首字母打法永远是「第一次选不中」。
+    sent: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(Sent)) = .empty,
     /// 词 → 命中键数/上屏次数等明细，先只留权重，其余列等接入排序时再加。
     /// 重放时记下的目录，append 时直接用，调用方不必再传一遍。
     dir: []const u8 = "",
@@ -141,7 +150,49 @@ pub const Store = struct {
     pub fn count(self: *const Store) usize {
         return self.word_w.count();
     }
+
+    /// 记一句「这串数字上屏的是这句」。
+    pub fn bumpSent(self: *Store, digits: []const u8, text: []const u8, delta: f64) !void {
+        const a = self.arena.allocator();
+        const gop = try self.sent.getOrPut(a, digits);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try a.dupe(u8, digits);
+            gop.value_ptr.* = .empty;
+        }
+        for (gop.value_ptr.items) |*s| {
+            if (std.mem.eql(u8, s.text, text)) {
+                s.w += delta;
+                return;
+            }
+        }
+        try gop.value_ptr.append(a, .{ .text = try a.dupe(u8, text), .w = delta });
+    }
+
+    /// 查这串数字学过的整句（按权重降序返回，最多 `max` 条）。
+    pub fn sentFor(self: *const Store, digits: []const u8, out: *[4]Sent) usize {
+        const list = self.sent.get(digits) orelse return 0;
+        var n: usize = 0;
+        for (list.items) |s| {
+            if (n == out.len) break;
+            var j = n;
+            while (j > 0 and out[j - 1].w < s.w) : (j -= 1) {
+                out[j] = out[j - 1];
+            }
+            out[j] = s;
+            n += 1;
+        }
+        return n;
+    }
 };
+
+/// 只吃 2~9 的纯数字串（T9 数字流）。空串与含其它字符一律 false。
+pub fn isAllDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (ch < '2' or ch > '9') return false;
+    }
+    return true;
+}
 
 /// 读取目录下所有 `study-*.tsv` 重放。`now_ts` 显式传入，保证「同一时间戳跑两次结果一致」。
 pub fn replay(
@@ -201,9 +252,9 @@ pub fn replay(
             const dev = f.next() orelse continue;
             const seq_s = f.next() orelse continue;
             const word = f.next() orelse continue;
-            _ = f.next() orelse continue; // py
+            const py = f.next() orelse continue;
             _ = f.next() orelse continue; // prev
-            _ = f.next() orelse continue; // act
+            const act = f.next() orelse continue;
 
             const ts = std.fmt.parseInt(i64, std.mem.trim(u8, ts_s, " "), 10) catch {
                 store.bad_lines += 1;
@@ -235,6 +286,12 @@ pub fn replay(
             const gop = try store.word_w.getOrPut(a, word);
             if (!gop.found_existing) gop.value_ptr.* = 0;
             gop.value_ptr.* += w;
+
+            // 九宫格整句事件：act == "t9"，py 列存数字串（如 9923），word 列存整句文本。
+            // 这类事件同时算词权重（上面已加），另外进「数字串 → 整句」的记忆表。
+            if (std.mem.eql(u8, act, "t9") and isAllDigits(py)) {
+                try store.bumpSent(py, word, w);
+            }
         }
     }
 
