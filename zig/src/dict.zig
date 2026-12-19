@@ -97,6 +97,11 @@ pub const Dict = struct {
     /// 在 `xian` 这类输入上炸出上百万条字母组合，且跨路排序没有共同基准）。
     t9: []KeyItem = &.{},
     syllable_list: []const []const u8 = &.{},
+    /// 音节集合（成员判断用）：T9 数字流连打要靠它判断「这个字母串是否已构成一个完整音节」。
+    syl_set: std.StringHashMapUnmanaged(void) = .empty,
+    /// 数字前缀 → 音节表：键是音节的数字形（`xiang` → `94264`）的任意前缀，值是数字形以它开头的音节。
+    /// 一份表同时服务三种打法：长度 1 是首字母、整长是全拼、末位半截是末尾容错。
+    syl_by_digits: std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)) = .empty,
     /// 热门前缀表：1~2 个字母的整串前缀 → 预先排好的 top-300 词条下标（扁平存放）。
     /// 存在的意义：不做表的首次按键要走「3,500 条里选前 300」（0.5~1.6 ms），
     /// 查表只是 300 次顺序读（几十微秒）。M2 的 dict.bin 会直接把这块落盘。
@@ -113,6 +118,8 @@ pub const Dict = struct {
     /// 个人词库通常几十到几千条，重建比每次连打逐词还原拼音便宜。
     learn_py: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(LearnedWord)) = .empty,
     learn_indexed: usize = std.math.maxInt(usize),
+    /// T9 音节前缀树（v3 起从 dict.bin 读；老格式为 null，退回慢路径）。
+    t9_tree: ?T9Tree = null,
     stats: Stats = .{ .entries = 0, .full_keys = 0, .initial_keys = 0, .syllables = 0, .files = 0, .bytes = 0 },
 
     pub const max_recall: usize = 300;
@@ -336,6 +343,9 @@ pub const Dict = struct {
         self.initials = init_.items;
         self.syllable_list = syl_list.items;
 
+        // 音节集合：T9 连打逐字母推进时要频繁判断「当前是不是一个完整音节」，
+        // 400 个音节线性扫太慢，建一次哈希表。
+        try self.buildSylIndex();
         // 热门前缀表必须在 full 排序之后建（依赖有序区间的二分）。
         try self.buildHot(a);
         try self.buildT9Keys(a);
@@ -985,6 +995,30 @@ pub const Dict = struct {
             std.sort.lowerBound(KeyItem, self.full, lo, cmpProbe);
     }
 
+    /// 这个字母串是不是一个完整音节（`xiang` 是，`xian` …也是，`xi` 不是）。
+    pub fn isSyllable(self: *const Dict, s: []const u8) bool {
+        if (s.len == 0 or s.len > 6) return false;
+        return self.syl_set.contains(s);
+    }
+
+    /// 建音节索引：成员表 + 数字前缀表（`load` 与 `openBin` 两条路都要调，别只加一条）。
+    fn buildSylIndex(self: *Dict) !void {
+        const a = self.arena.allocator();
+        for (self.syllable_list) |s| {
+            try self.syl_set.put(a, s, {});
+            var dbuf: [8]u8 = undefined;
+            if (s.len > dbuf.len) continue;
+            for (s, 0..) |ch, ix| dbuf[ix] = digitOf(ch);
+            var l: usize = 1;
+            while (l <= s.len) : (l += 1) {
+                const key = try a.dupe(u8, dbuf[0..l]);
+                const gop = try self.syl_by_digits.getOrPut(a, key);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(a, s);
+            }
+        }
+    }
+
     /// 诊断用：直接拿「已拼好的键」（可含 0x00）查命中的键条数，不做归一化。
     pub fn rangeOf(self: *const Dict, key: []const u8) usize {
         if (key.len == 0 or key.len >= 160) return 0;
@@ -1431,7 +1465,7 @@ fn parseTsv(a: std.mem.Allocator, data: []const u8, out: *std.ArrayListUnmanaged
 
 const bin_magic = [4]u8{ 'A', 'I', 'Z', 'B' };
 /// 1 → 2：BinKey 去掉 pfx（可由 key 重算，省 2.1 MB 文件体积）
-const bin_version: u16 = 2;
+const bin_version: u16 = 3;
 
 const BinHeader = extern struct {
     magic: [4]u8,
@@ -1454,7 +1488,34 @@ const BinHeader = extern struct {
     off_pool: u32,
     off_syl_pool: u32,
     total_len: u32,
+    /// v3：T9 音节前缀树（混合打法索引）。三个计数 + 五段偏移，全部 4 字节对齐。
+    /// 节点 i 的子边是 [cbase[i], cbase[i+1])，叶子是 [lbase[i], lbase[i+1])。
+    t9_node_count: u32,
+    t9_edge_count: u32,
+    t9_leaf_count: u32,
+    off_t9_cbase: u32,
+    off_t9_lbase: u32,
+    off_t9_esyl: u32,
+    off_t9_echild: u32,
+    off_t9_leaf: u32,
     _reserved: [4]u8 = .{ 0, 0, 0, 0 },
+};
+
+/// T9 音节前缀树的加载视图（v3 起落盘，见 docs/engine.md 第 10 节）。
+pub const T9Tree = struct {
+    /// 长度 n+1：节点 i 的子边区间 [cbase[i], cbase[i+1])
+    cbase: []const u32,
+    /// 长度 n+1：节点 i 的叶子（词条下标）区间 [lbase[i], lbase[i+1])
+    lbase: []const u32,
+    /// 每条边的音节下标（指向 syllable_list）
+    esyl: []const u16,
+    /// 每条边指向的子节点
+    echild: []const u32,
+    /// 叶子：词条下标
+    leaf: []const u32,
+    pub fn nodeCount(self: T9Tree) usize {
+        return if (self.cbase.len == 0) 0 else self.cbase.len - 1;
+    }
 };
 
 /// word / pinyin / initials 在 pool 里紧邻存放，只记起点和三个长度。
@@ -1493,8 +1554,111 @@ const BinHot = extern struct {
 fn alignUp8(n: usize) usize {
     return (n + 7) & ~@as(usize, 7);
 }
+/// v3：从词条建 T9 音节前缀树。节点 = 拼音音节，边 = 该音节的转移，叶子 = 词条下标。
+/// 三种打法（首字母 / 全拼 / 混打）都靠在这棵树上做位姿 DP 解决，
+/// 因此不必把每个词的 2^k 条打法展开落盘（见 docs/engine.md 第 10 节）。
+fn buildT9Tree(d: *const Dict, a: std.mem.Allocator) !T9Tree {
+    var sid: std.StringHashMapUnmanaged(u16) = .empty;
+    defer sid.deinit(a);
+    for (d.syllable_list, 0..) |s, i| {
+        if (i > 0xFFFF) return error.TooManySyllables;
+        try sid.put(a, s, @intCast(i));
+    }
+
+    var emap: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    defer emap.deinit(a);
+    try emap.ensureTotalCapacity(a, @intCast(d.entries.len * 2 + 16));
+
+    var par: std.ArrayListUnmanaged(u32) = .empty;
+    defer par.deinit(a);
+    var psyl: std.ArrayListUnmanaged(u16) = .empty;
+    defer psyl.deinit(a);
+    var term: std.ArrayListUnmanaged(u32) = .empty;
+    defer term.deinit(a);
+    try par.append(a, 0);
+    try psyl.append(a, 0);
+    try term.ensureTotalCapacity(a, d.entries.len);
+
+    for (d.entries) |e| {
+        var cur: u32 = 0;
+        var bad = false;
+        var it = std.mem.tokenizeAny(u8, e.pinyin, " \x00");
+        while (it.next()) |s| {
+            if (s.len == 0) continue;
+            const id = sid.get(s) orelse {
+                bad = true;
+                break;
+            };
+            const k = (@as(u64, cur) << 16) | @as(u64, id);
+            if (emap.get(k)) |nxt| {
+                cur = nxt;
+            } else {
+                const nn: u32 = @intCast(par.items.len);
+                try par.append(a, cur);
+                try psyl.append(a, id);
+                try emap.put(a, k, nn);
+                cur = nn;
+            }
+        }
+        // 音节不在表里的词条挂根节点：不该发生，真发生也不至于崩
+        term.appendAssumeCapacity(if (bad) 0 else cur);
+    }
+
+    const n: usize = par.items.len;
+
+    // 子边按节点压平：先数、再前缀和、再填
+    const cnt = try a.alloc(u32, n);
+    defer a.free(cnt);
+    @memset(cnt, 0);
+    for (par.items[1..]) |p| cnt[p] += 1;
+    const cbase = try a.alloc(u32, n + 1);
+    var acc: u32 = 0;
+    for (0..n) |i| {
+        cbase[i] = acc;
+        acc += cnt[i];
+    }
+    cbase[n] = acc;
+    const esyl = try a.alloc(u16, acc);
+    const echild = try a.alloc(u32, acc);
+    const fill = try a.alloc(u32, n);
+    defer a.free(fill);
+    @memcpy(fill, cbase[0..n]);
+    for (par.items[1..], 1..) |p, i| {
+        const at = fill[p];
+        fill[p] += 1;
+        echild[at] = @intCast(i);
+        esyl[at] = psyl.items[i];
+    }
+
+    // 叶子同理
+    const lcnt = try a.alloc(u32, n);
+    defer a.free(lcnt);
+    @memset(lcnt, 0);
+    for (term.items) |t| lcnt[t] += 1;
+    const lbase = try a.alloc(u32, n + 1);
+    var lacc: u32 = 0;
+    for (0..n) |i| {
+        lbase[i] = lacc;
+        lacc += lcnt[i];
+    }
+    lbase[n] = lacc;
+    const leaf = try a.alloc(u32, lacc);
+    const lfill = try a.alloc(u32, n);
+    defer a.free(lfill);
+    @memcpy(lfill, lbase[0..n]);
+    for (term.items, 0..) |t, i| {
+        const at = lfill[t];
+        lfill[t] += 1;
+        leaf[at] = @intCast(i);
+    }
+
+    return .{ .cbase = cbase, .lbase = lbase, .esyl = esyl, .echild = echild, .leaf = leaf };
+}
+
 /// 把一份已加载好的词典序列化成 dict.bin，返回文件字节数。
 pub fn packDict(d: *const Dict, io: std.Io, path: []const u8, a: std.mem.Allocator) !usize {
+    // v3：先把 T9 音节前缀树建出来（纯派生数据，不依赖任何外部状态）
+    const t9tree = try buildT9Tree(d, a);
     var pool: std.ArrayListUnmanaged(u8) = .empty;
     var syl_pool: std.ArrayListUnmanaged(u8) = .empty;
 
@@ -1566,6 +1730,20 @@ pub fn packDict(d: *const Dict, io: std.Io, path: []const u8, a: std.mem.Allocat
     const off_hot_idx: u32 = @intCast(out.items.len);
     try out.appendSlice(a, std.mem.sliceAsBytes(d.hot_idx));
 
+    // T9 音节树：五段平行数组，全部 4 字节对齐（esyl 是 u16，紧跟 lbase 后要补齐）
+    while (out.items.len % 4 != 0) try out.append(a, 0);
+    const off_t9_cbase: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(t9tree.cbase));
+    const off_t9_lbase: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(t9tree.lbase));
+    const off_t9_esyl: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(t9tree.esyl));
+    while (out.items.len % 4 != 0) try out.append(a, 0);
+    const off_t9_echild: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(t9tree.echild));
+    const off_t9_leaf: u32 = @intCast(out.items.len);
+    try out.appendSlice(a, std.mem.sliceAsBytes(t9tree.leaf));
+
     while (out.items.len % 8 != 0) try out.append(a, 0);
     const off_pool: u32 = @intCast(out.items.len);
     try out.appendSlice(a, pool.items);
@@ -1594,6 +1772,14 @@ pub fn packDict(d: *const Dict, io: std.Io, path: []const u8, a: std.mem.Allocat
         .off_pool = off_pool,
         .off_syl_pool = off_syl_pool,
         .total_len = @intCast(out.items.len),
+        .t9_node_count = @intCast(t9tree.nodeCount()),
+        .t9_edge_count = @intCast(t9tree.esyl.len),
+        .t9_leaf_count = @intCast(t9tree.leaf.len),
+        .off_t9_cbase = off_t9_cbase,
+        .off_t9_lbase = off_t9_lbase,
+        .off_t9_esyl = off_t9_esyl,
+        .off_t9_echild = off_t9_echild,
+        .off_t9_leaf = off_t9_leaf,
     };
     @memcpy(out.items[0..@sizeOf(BinHeader)], std.mem.asBytes(&header));
 
@@ -1640,6 +1826,7 @@ pub fn openBin(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Dict {
     const sylls = try a.alloc([]const u8, h.syl_count);
     for (sr, 0..) |r, i| sylls[i] = syl_pool[r.off..][0..r.len];
     self.syllable_list = sylls;
+    try self.buildSylIndex();
 
     const hr = std.mem.bytesAsSlice(BinHot, bytes[h.off_hot..][0 .. h.hot_count * @sizeOf(BinHot)]);
     const hot = try a.alloc(HotEntry, h.hot_count);
@@ -1650,6 +1837,25 @@ pub fn openBin(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !*Dict {
 
     const hi = std.mem.bytesAsSlice(u32, bytes[h.off_hot_idx..][0 .. h.hot_idx_count * @sizeOf(u32)]);
     self.hot_idx = try a.dupe(u32, @alignCast(hi));
+
+    // v3：T9 音节前缀树（五段平行数组）。老格式没有这一段，`t9_tree` 留 null。
+    if (h.t9_node_count > 0 and h.t9_edge_count > 0) {
+        const nc: usize = h.t9_node_count;
+        const ec: usize = h.t9_edge_count;
+        const lc: usize = h.t9_leaf_count;
+        const cb = std.mem.bytesAsSlice(u32, bytes[h.off_t9_cbase..][0 .. (nc + 1) * @sizeOf(u32)]);
+        const lb = std.mem.bytesAsSlice(u32, bytes[h.off_t9_lbase..][0 .. (nc + 1) * @sizeOf(u32)]);
+        const es = std.mem.bytesAsSlice(u16, bytes[h.off_t9_esyl..][0 .. ec * @sizeOf(u16)]);
+        const ech = std.mem.bytesAsSlice(u32, bytes[h.off_t9_echild..][0 .. ec * @sizeOf(u32)]);
+        const lf = std.mem.bytesAsSlice(u32, bytes[h.off_t9_leaf..][0 .. lc * @sizeOf(u32)]);
+        self.t9_tree = .{
+            .cbase = try a.dupe(u32, @alignCast(cb)),
+            .lbase = try a.dupe(u32, @alignCast(lb)),
+            .esyl = try a.dupe(u16, @alignCast(es)),
+            .echild = try a.dupe(u32, @alignCast(ech)),
+            .leaf = try a.dupe(u32, @alignCast(lf)),
+        };
+    }
 
     // dict.bin 里暂不落盘 t9 键：先在内存里从 full 推出来，等 T9 语义稳定再进格式
     // （进格式要同时改 packDict / bin_version，过早固化会让调参每次都得重新打包）。
@@ -1909,4 +2115,299 @@ test "dict.bin 打包回读与 TSV 逐位一致" {
         const bytes = try fsx.readAll(io, arena.allocator(), bn, 1 << 20);
         try std.testing.expectEqualSlices(u8, &bin_magic, bytes[0..4]);
     }
+}
+
+// ---------------- T9 数字流连打（设计见 docs/engine.md 第 9 节） ----------------
+
+/// 数字键 → 可能字母（下标是数字字符本身）。
+fn t9Letters(ch: u8) []const u8 {
+    return switch (ch) {
+        '2' => "abc",
+        '3' => "def",
+        '4' => "ghi",
+        '5' => "jkl",
+        '6' => "mno",
+        '7' => "pqrs",
+        '8' => "tuv",
+        '9' => "wxyz",
+        else => "",
+    };
+}
+
+const T9Hyp = struct {
+    score: f64,
+    prev: i32,
+    word: u32,
+    learned: ?[]const u8 = null,
+};
+
+/// 数字流音节格 DP：每个音节可以吃 1 位（首字母）或 n 位（全拼），同一个词内可以混用。
+/// 逐**字母**推进而不是逐音节枚举——`9923` 光字母组合就 144 种，枚举必爆；
+/// 字母一多就打一次 `rangeOf` 前缀查询，走不通立刻死，状态量被词典本身限住。
+const T9Composer = struct {
+    d: *const Dict,
+    dg: []const u8,
+    wq: Dict.SegWeights,
+    lists: []i32,
+    counts: []u8,
+    beam: usize,
+    pool: *std.ArrayListUnmanaged(T9Hyp),
+    alloc: std.mem.Allocator,
+    nodes: usize = 0,
+
+    fn insert(self: *T9Composer, pos: usize, h: T9Hyp) void {
+        const cap = self.beam;
+        const cnt = self.counts[pos];
+        const arr = self.lists[pos * cap ..][0..cap];
+
+        var idx: usize = 0;
+        while (idx < cnt and self.pool.items[@intCast(arr[idx])].score >= h.score) : (idx += 1) {}
+        if (idx >= cap) return;
+
+        const hidx: i32 = @intCast(self.pool.items.len);
+        self.pool.append(self.alloc, h) catch return;
+
+        var k: usize = if (cnt < cap) cnt else cap - 1;
+        while (k > idx) : (k -= 1) arr[k] = arr[k - 1];
+        arr[idx] = hidx;
+        if (cnt < cap) self.counts[pos] = cnt + 1;
+    }
+
+    /// 学过的条目钉进队首：beam 按分值截断时不许把它当差候选扔掉（同 26 键的 insertPinned）。
+    fn insertPinned(self: *T9Composer, pos: usize, h: T9Hyp) void {
+        const cap = self.beam;
+        const cnt = self.counts[pos];
+        const arr = self.lists[pos * cap ..][0..cap];
+        const hidx: i32 = @intCast(self.pool.items.len);
+        self.pool.append(self.alloc, h) catch return;
+        var k: usize = if (cnt < cap) cnt else cap - 1;
+        while (k > 0) : (k -= 1) arr[k] = arr[k - 1];
+        arr[0] = hidx;
+        if (cnt < cap) self.counts[pos] = cnt + 1;
+    }
+
+    fn pushHyps(self: *T9Composer, from: usize, to: usize, word: u32, cost: f64) void {
+        const cnt = self.counts[from];
+        var i: usize = 0;
+        while (i < cnt) : (i += 1) {
+            const hp_idx = self.lists[from * self.beam + i];
+            const base = self.pool.items[@intCast(hp_idx)].score;
+            self.insert(to, .{
+                .score = base + cost,
+                .prev = hp_idx,
+                .word = word,
+            });
+        }
+    }
+
+    /// 收一个词：词典同拼音词条（同音取前 3）+ 个人词库里的同一个词。
+    fn closeWord(self: *T9Composer, from: usize, to: usize, key: []const u8, extra: f64) void {
+        if (key.len == 0 or key.len + 1 > 96) return;
+
+        var ext: [98]u8 = undefined;
+        @memcpy(ext[0..key.len], key);
+        ext[key.len] = 0xFF;
+        const ext_s = ext[0 .. key.len + 1];
+
+        const lo = std.sort.lowerBound(KeyItem, self.d.full, Dict.Probe{ .pfx = packPfx(key), .key = key }, Dict.cmpProbe);
+        const hi = std.sort.lowerBound(KeyItem, self.d.full, Dict.Probe{ .pfx = packPfx(ext_s), .key = ext_s }, Dict.cmpProbe);
+
+        var syls: usize = 1;
+        for (key) |ch| {
+            if (ch == 0) syls += 1;
+        }
+
+        var got: usize = 0;
+        var i = lo;
+        while (i < hi and got < Dict.seg_max_homophones) : (i += 1) {
+            const it = self.d.full[i];
+            if (it.key.len != key.len) break;
+            const e = self.d.entries[it.idx];
+            const rank = @as(f64, @floatFromInt(it.idx)) + self.wq.rank_smooth;
+            const cost = self.wq.idx_w * -std.math.log10(rank) +
+                self.wq.base_w * std.math.log10(e.base + 0.02) +
+                self.wq.syl_bonus * @as(f64, @floatFromInt(syls)) -
+                self.wq.word_penalty + extra;
+            self.pushHyps(from, to, it.idx, cost);
+            got += 1;
+        }
+
+        // 个人词库（按拼音，和 26 键共用一张表）：学过的词在 T9 上一样要冒头。
+        if (self.d.learn) |st| {
+            if (self.d.learn_indexed == st.count()) {
+                var plain_buf: [96]u8 = undefined;
+                var pn: usize = 0;
+                for (key) |ch| {
+                    if (ch == 0) continue;
+                    if (pn == plain_buf.len) break;
+                    plain_buf[pn] = ch;
+                    pn += 1;
+                }
+                if (self.d.learn_py.get(plain_buf[0..pn])) |list| {
+                    for (list.items) |lw| {
+                        const bw = @min(self.wq.learn_cap, lw.w);
+                        const cost = self.wq.user_w * bw - self.wq.word_penalty + extra;
+                        const cnt = self.counts[from];
+                        var j: usize = 0;
+                        while (j < cnt) : (j += 1) {
+                            const hp_idx = self.lists[from * self.beam + j];
+                            const base = self.pool.items[@intCast(hp_idx)].score;
+                            self.insertPinned(to, .{
+                                .score = base + cost,
+                                .prev = hp_idx,
+                                .word = std.math.maxInt(u32),
+                                .learned = lw.text,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 逐音节推进：`start` 是词起始数字位，`p` 是当前数字位，`klen` 是 keybuf 已有长度。
+    fn walk(self: *T9Composer, start: usize, p: usize, keybuf: *[96]u8, klen: usize, depth: usize) void {
+        if (self.nodes >= Dict.seg_max_nodes) return;
+        self.nodes += 1;
+
+        const n = self.dg.len;
+        var l: usize = 1;
+        while (l <= 6 and p + l <= n) : (l += 1) {
+            const chunk = self.dg[p .. p + l];
+            const list = self.d.syl_by_digits.get(chunk) orelse continue;
+            const at_end = (p + l == n);
+
+            for (list.items) |s| {
+                // s.len == l：全拼（数字够长，整段吃掉）
+                // s.len >  l：只打了 s 的一部分 —— l=1 是首字母（任何位置都允许），l>1 只允许出现在末尾（末尾半截）
+                // s.len <  l：不可能，跳过
+                if (s.len < l) continue;
+                const partial = s.len > l;
+                if (partial and l > 1 and !at_end) continue;
+                const penalty: f64 = if (partial and l > 1) -0.3 else 0;
+
+                const sep: usize = if (klen == 0) 0 else 1;
+                if (klen + sep + s.len + 2 >= keybuf.len) continue;
+                if (sep == 1) keybuf[klen] = 0;
+                @memcpy(keybuf[klen + sep ..][0..s.len], s);
+                const nk = klen + sep + s.len;
+
+                // 规则一：拼音前缀必须存在，否则这条路整条死。
+                if (self.d.rangeOf(keybuf[0..nk]) == 0) continue;
+
+                if (at_end) self.closeWord(start, n, keybuf[0..nk], penalty);
+                if (p + l < n and depth + 1 < Dict.seg_max_word_syl) {
+                    self.walk(start, p + l, keybuf, nk, depth + 1);
+                }
+            }
+        }
+    }
+};
+
+/// 数字流连打主入口：返回整句候选（分数越高越靠前）。
+pub fn composeDigits(d: *const Dict, alloc: std.mem.Allocator, raw: []const u8, limit: usize, wq: Dict.SegWeights) ![]Dict.SentHit {
+    var buf: [24]u8 = undefined;
+    var n: usize = 0;
+    for (raw) |ch| {
+        if (ch < '2' or ch > '9') continue;
+        if (n == buf.len) return &.{};
+        buf[n] = ch;
+        n += 1;
+    }
+    const dg = buf[0..n];
+    if (n < 2) return &.{}; // 1 位全是候选，凑整句纯属干扰
+
+    const beam = Dict.seg_beam;
+    const lists = try alloc.alloc(i32, (n + 1) * beam);
+    @memset(lists, -1);
+    const counts = try alloc.alloc(u8, n + 1);
+    @memset(counts, 0);
+
+    var pool: std.ArrayListUnmanaged(T9Hyp) = .empty;
+    try pool.append(alloc, .{ .score = 0, .prev = -1, .word = std.math.maxInt(u32) });
+    lists[0] = 0;
+    counts[0] = 1;
+
+    var c = T9Composer{
+        .d = d,
+        .dg = dg,
+        .wq = wq,
+        .lists = lists,
+        .counts = counts,
+        .beam = beam,
+        .pool = &pool,
+        .alloc = alloc,
+    };
+
+    var pos: usize = 0;
+    while (pos < n) : (pos += 1) {
+        if (c.counts[pos] == 0) continue;
+        var keybuf: [96]u8 = undefined;
+        c.walk(pos, pos, &keybuf, 0, 0);
+    }
+
+    const src = lists[n * beam ..][0..counts[n]];
+    if (src.len == 0) return &.{};
+
+    // 按分数降序（越高越好）
+    var idxs: [Dict.seg_beam]i32 = undefined;
+    var m: usize = 0;
+    for (src) |h| {
+        idxs[m] = h;
+        m += 1;
+    }
+    var i: usize = 1;
+    while (i < m) : (i += 1) {
+        const x = idxs[i];
+        var j = i;
+        while (j > 0 and pool.items[@intCast(idxs[j - 1])].score < pool.items[@intCast(x)].score) : (j -= 1) {
+            idxs[j] = idxs[j - 1];
+        }
+        idxs[j] = x;
+    }
+
+    const lim = if (limit == 0) 10 else @min(limit, Dict.seg_beam);
+    var out: std.ArrayListUnmanaged(Dict.SentHit) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+
+    for (idxs[0..m]) |h0| {
+        var h = h0;
+        var words: u32 = 0;
+        var bytes: usize = 0;
+        while (h >= 0) {
+            const hp = pool.items[@intCast(h)];
+            if (hp.learned) |t| {
+                words += 1;
+                bytes += t.len;
+            } else if (hp.word != std.math.maxInt(u32)) {
+                words += 1;
+                bytes += d.entries[hp.word].word.len;
+            }
+            h = hp.prev;
+        }
+        if (bytes == 0) continue;
+
+        const text = try alloc.alloc(u8, bytes);
+        var w: usize = bytes;
+        h = h0;
+        while (h >= 0) {
+            const hp = pool.items[@intCast(h)];
+            if (hp.learned) |t| {
+                w -= t.len;
+                @memcpy(text[w..][0..t.len], t);
+            } else if (hp.word != std.math.maxInt(u32)) {
+                const s = d.entries[hp.word].word;
+                w -= s.len;
+                @memcpy(text[w..][0..s.len], s);
+            }
+            h = hp.prev;
+        }
+
+        if (seen.contains(text)) continue;
+        try seen.put(alloc, text, {});
+        try out.append(alloc, .{ .text = text, .score = pool.items[@intCast(h0)].score, .words = words });
+        if (out.items.len >= lim) break;
+    }
+
+    return out.items;
 }

@@ -23,6 +23,7 @@ pub const Profile = profile.Profile;
 /// 预编译词典：`packDict` 把已加载的词典写成 dict.bin，`open` 自动识别 bin / TSV / 目录。
 pub const packDict = dict.packDict;
 pub const openDict = dict.open;
+pub const composeDigits = dict.composeDigits;
 
 test {
     _ = @import("model.zig");

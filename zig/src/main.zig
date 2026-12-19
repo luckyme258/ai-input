@@ -133,6 +133,19 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         try runCompose(io, gpa, arena, argv[2], argv[3], show, study_dir, w);
+    } else if (std.mem.eql(u8, cmd, "t9seg")) {
+        if (argv.len < 4) return usageErr(io, "t9seg 需要词典路径与数字串");
+        var show: usize = 10;
+        var study_dir: ?[]const u8 = null;
+        var ai: usize = 4;
+        while (ai < argv.len) : (ai += 1) {
+            if (std.mem.startsWith(u8, argv[ai], "--study=")) {
+                study_dir = argv[ai]["--study=".len..];
+            } else {
+                show = std.fmt.parseInt(usize, argv[ai], 10) catch 10;
+            }
+        }
+        try runT9Compose(io, gpa, arena, argv[2], argv[3], show, study_dir, w);
     } else if (std.mem.eql(u8, cmd, "keys")) {
         if (argv.len < 3) return usageErr(io, "keys 需要词典路径");
         try runKeys(io, gpa, arena, argv[2], w);
@@ -837,6 +850,41 @@ fn runCompose(
     const us_elapsed = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
 
     try w.print("连打「{s}」拼出 {d} 条整句（{d:.0} µs）\n", .{ query, hits.len, us_elapsed });
+    for (hits, 0..) |h, i| {
+        try w.print("{d:>3}. {s:<24} {d} 词  score={d:.4}\n", .{ i + 1, h.text, h.words, h.score });
+    }
+}
+
+fn runT9Compose(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    digits: []const u8,
+    show: usize,
+    study_dir: ?[]const u8,
+    w: *std.Io.Writer,
+) !void {
+    const d = try loadDict(io, gpa, path);
+    defer {
+        d.deinit();
+        gpa.destroy(d);
+    }
+
+    var st: engine.learn.Store = undefined;
+    if (study_dir) |sd| {
+        const now_s: i64 = @intCast(@divFloor(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms), 1000));
+        st = try engine.learn.replay(gpa, io, sd, now_s, engine.learn.default_half_life_days);
+        d.attachLearn(&st);
+        try w.print("个人词库：{s}｜事件 {d}｜词 {d}\n", .{ sd, st.events, st.count() });
+    }
+    defer if (study_dir != null) st.deinit();
+
+    const t0 = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const hits = try engine.dict.composeDigits(d, arena, digits, show, .{});
+    const us_elapsed = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1000.0;
+
+    try w.print("数字「{s}」拼出 {d} 条整句（{d:.0} µs）\n", .{ digits, hits.len, us_elapsed });
     for (hits, 0..) |h, i| {
         try w.print("{d:>3}. {s:<24} {d} 词  score={d:.4}\n", .{ i + 1, h.text, h.words, h.score });
     }
